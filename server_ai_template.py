@@ -1,15 +1,16 @@
 """
-COD+ 2026 — Sokratik Yapay Zeka, Öğrenci Analizi ve Danışman Klonu API Sunucusu (FastAPI v2.0)
+COD+ 2026 — 4 Modlu Yapay Zeka, Proje Copilotu ve Danışman Klonu API Sunucusu (FastAPI v3.0.0)
 
-Özellikler:
-1. Üç Ayrı Yapay Zeka Modu (`mode` parametresi):
-   - `lesson_socratic`: Ders İçi Kademeli Sokratik Öğretmen (`hint_tier`: 1, 2, 3+)
-   - `general_assistant`: Genel COD+ Yazılım Asistanı (harita, serbest IDE, genel yazılım)
-   - `mentor_clone`: Danışman Klonu / Proje Mentörü (öğrenilmiş danışman profili ile rehberlik)
-2. Öğrenci Verisi Öğrenme, Zayıflık Tespiti ve `lesson_catalog` Üzerinden Önceki Ders Tekrar Önerisi
-3. Danışman Davranış Analizi (`POST /api/ai/mentor-learn` + `mentor_events`) & Kalıcı Danışman Profili
-4. Satır Satır Kod Analizi (`POST /api/ai/explain-code`)
-5. 660+ Örneklik Veri Setinden RAG, Sokratik Guardrail, XSS-Güvenli HTML Formatı ve Hata Koruması
+4 Ayrı Yapay Zeka Modu (`mode` parametresi):
+1. `lesson_socratic`   : Ders İçi Kademeli Sokratik Öğretmen (`can_provide_code: false`, `hint_tier`: 1/2/3+, ders tekrar önerisi)
+2. `project_copilot`   : Kalfa/Usta/Uzman & Proje Geliştirme Ortağı (`can_provide_code: true`, ChatGPT/Gemini tarzı tam kod & mimari desteği)
+3. `mentor_clone`      : Danışman / Mentör Klonu AI (`can_provide_code: true`, danışman davranış profili + aktif proje/görev analizi; asla ders dayatmaz)
+4. `general_assistant` : Genel COD+ Yazılım Asistanı (platform, diller, algoritma, kariyer; asla ders dayatmaz)
+
+Kesin Kural:
+- `context.lesson_title` null/boş ise veya `mode != "lesson_socratic"` ise RAG ders örnekleri çekilmez ve hiçbir ders adı anılmaz.
+- `can_provide_code == true` ise AI doğrudan çalışan kod bloğu ve uygulama örneği verebilir.
+- `can_provide_code == false` (`lesson_socratic`) ise kademeli Sokratik kısıt ve guardrail uygulanır.
 """
 
 from __future__ import annotations
@@ -49,7 +50,8 @@ OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").stri
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
 
 MAX_HISTORY_TURNS = 5  # Kullanıcı + asistan toplam 10 mesaj saklanır
-VALID_MODES = {"lesson_socratic", "general_assistant", "mentor_clone"}
+VALID_MODES = {"lesson_socratic", "project_copilot", "mentor_clone", "general_assistant"}
+ADVANCED_RANKS = {"kalfa", "usta", "uzman", "senior", "lead", "danisman", "danışman", "mentor"}
 
 OUT_OF_SCOPE_KEYWORDS = [
     "fal", "kahve falı", "burç", "astroloji", "horoskop", "aşk", "sevgili",
@@ -69,7 +71,6 @@ DIRECT_LEAK_REQUEST_PATTERNS = [
     r"benim\s+yerime\s+.*tamamla",
 ]
 
-# Kavram/zayıflık tespiti ve önceki ders eşleştirme sözlüğü
 CONCEPT_PATTERNS: List[Dict[str, Any]] = [
     {
         "label": "HTML başlık ve temel etiketler",
@@ -138,7 +139,6 @@ CONCEPT_PATTERNS: List[Dict[str, Any]] = [
     },
 ]
 
-# Danışman olaylarından öncelik ve üslup çıkarma kuralları
 MENTOR_PRIORITY_KEYWORDS: Dict[str, List[str]] = {
     "Temiz ve okunabilir kod": ["temiz", "okunabilir", "clean", "sade", "anlaşılır", "yorum"],
     "Modüler ve küçük fonksiyonlar": ["modüler", "fonksiyon", "böl", "tek sorumluluk", "küçük", "tekrar etme", "dry"],
@@ -162,8 +162,10 @@ class ChatRequest(BaseModel):
     mode: Optional[str] = None
     user_id: Optional[str] = None
     email: Optional[str] = None
-    role: str = "ogrenci"
     user: str = "Geliştirici"
+    role: str = "ogrenci"
+    user_rank: Optional[str] = None
+    can_provide_code: Optional[bool] = None
     language: str = "HTML"
     hint_tier: Optional[int] = None
     conversation_history: List[Dict[str, Any]] = Field(default_factory=list)
@@ -184,10 +186,12 @@ class MentorLearnRequest(BaseModel):
     mentor_id: Optional[str] = None
     mentor_name: Optional[str] = None
     mentorName: Optional[str] = None
+    event: Optional[Dict[str, Any]] = None
     events: List[Dict[str, Any]] = Field(default_factory=list)
     # Tekil olay doğrudan kök seviyede gönderilirse de kabul edilir
     event_type: Optional[str] = None
     action: Optional[str] = None
+    type: Optional[str] = None
     description: Optional[str] = None
     feedback: Optional[str] = None
     topic: Optional[str] = None
@@ -237,7 +241,7 @@ def save_json_store(path: Path, data: Any) -> None:
 
 DATASET_ROWS = load_jsonl(DATASET_PATH)
 
-app = FastAPI(title="COD+ 2026 Sokratik Yapay Zeka & Mentör Klonu API", version="2.0.0")
+app = FastAPI(title="COD+ 2026 4-Modlu Yapay Zeka API", version="3.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -255,23 +259,63 @@ def resolve_user_key(req: ChatRequest) -> str:
     return "Geliştirici"
 
 
+def resolve_user_rank(req: ChatRequest) -> str:
+    ctx = req.context or {}
+    for candidate in (req.user_rank, ctx.get("user_rank"), ctx.get("rank"), ctx.get("league")):
+        if candidate and str(candidate).strip():
+            return str(candidate).strip()
+    return "Çırak"
+
+
+def has_active_lesson(req: ChatRequest) -> bool:
+    ctx = req.context or {}
+    lesson_title = ctx.get("lesson_title")
+    return bool(lesson_title and str(lesson_title).strip())
+
+
 def resolve_mode(req: ChatRequest) -> str:
-    raw = (req.mode or (req.context or {}).get("mode") or "").strip().lower()
+    ctx = req.context or {}
+    raw = (req.mode or ctx.get("mode") or "").strip().lower()
     aliases = {
         "lesson": "lesson_socratic",
         "socratic": "lesson_socratic",
         "lesson_socratic": "lesson_socratic",
-        "general": "general_assistant",
-        "assistant": "general_assistant",
-        "general_assistant": "general_assistant",
+        "copilot": "project_copilot",
+        "project": "project_copilot",
+        "project_copilot": "project_copilot",
         "mentor": "mentor_clone",
         "clone": "mentor_clone",
         "mentor_clone": "mentor_clone",
+        "general": "general_assistant",
+        "assistant": "general_assistant",
+        "general_assistant": "general_assistant",
     }
     if raw in aliases:
         return aliases[raw]
-    # Geriye dönük uyumluluk: mode gönderilmezse lesson_socratic varsayılır
+
+    # Mode açıkça gelmezse güvenli akıllı yönlendirme (asla ders dışında lesson_socratic zorlama!)
+    role_low = (req.role or "").strip().lower()
+    if role_low in ("danisman", "danışman", "mentor", "advisor", "ogretmen", "öğretmen"):
+        return "mentor_clone"
+
+    lesson_present = has_active_lesson(req) or bool(ctx.get("lesson_id"))
+    if not lesson_present:
+        if req.can_provide_code is True or ctx.get("active_projects") or ctx.get("active_tasks"):
+            return "project_copilot"
+        if resolve_user_rank(req).lower() in ADVANCED_RANKS:
+            return "project_copilot"
+        return "general_assistant"
+
     return "lesson_socratic"
+
+
+def resolve_can_provide_code(req: ChatRequest, mode: str) -> bool:
+    ctx = req.context or {}
+    if req.can_provide_code is not None:
+        return bool(req.can_provide_code)
+    if ctx.get("can_provide_code") is not None:
+        return bool(ctx.get("can_provide_code"))
+    return mode != "lesson_socratic"
 
 
 def resolve_mentor_id(req: ChatRequest) -> str:
@@ -279,14 +323,19 @@ def resolve_mentor_id(req: ChatRequest) -> str:
     for candidate in (req.mentor_id, ctx.get("mentor_id"), ctx.get("advisor_id"), ctx.get("mentor_name"), ctx.get("mentorName")):
         if candidate and str(candidate).strip():
             return str(candidate).strip()
+    if (req.role or "").strip().lower() in ("danisman", "danışman", "mentor", "advisor"):
+        if req.user_id or req.email or req.user:
+            return resolve_user_key(req)
     for ev in req.mentor_events or []:
-        for k in ("mentor_id", "mentor_name", "mentorName"):
-            if ev.get(k):
-                return str(ev[k]).strip()
+        if isinstance(ev, dict):
+            for k in ("mentor_id", "mentor_name", "mentorName"):
+                if ev.get(k):
+                    return str(ev[k]).strip()
     for adv in req.mentor_advices or []:
-        for k in ("mentor_id", "mentorName", "mentor_name"):
-            if adv.get(k):
-                return str(adv[k]).strip()
+        if isinstance(adv, dict):
+            for k in ("mentor_id", "mentorName", "mentor_name"):
+                if adv.get(k):
+                    return str(adv[k]).strip()
     profiles = load_json_store(MENTOR_PROFILES_PATH, {})
     if profiles:
         return next(reversed(profiles.keys()))
@@ -308,6 +357,8 @@ def update_mentor_memory(incoming_advices: List[Dict[str, Any]]) -> List[Dict[st
     existing_keys = {(m.get("topic", ""), m.get("advice", "")) for m in stored}
     changed = False
     for adv in incoming_advices or []:
+        if not isinstance(adv, dict):
+            continue
         topic = str(adv.get("topic") or "Mimari Direktif").strip()
         advice = str(adv.get("advice") or "").strip()
         mentor_name = str(adv.get("mentorName") or adv.get("mentor_name") or "Danışman").strip()
@@ -326,7 +377,6 @@ def update_mentor_memory(incoming_advices: List[Dict[str, Any]]) -> List[Dict[st
 
 
 def _summarize_mentor_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
-    """Danışmanın kayıtlı aksiyonlarından öncelikler, görev kalıpları ve iletişim tonunu çıkarır."""
     events = profile.get("events", [])
     priority_counter: Counter[str] = Counter()
     tone_counter: Counter[str] = Counter()
@@ -336,13 +386,15 @@ def _summarize_mentor_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
     approval_criteria: List[str] = []
 
     for ev in events:
-        etype = str(ev.get("event_type") or ev.get("action") or "general").lower()
+        etype = str(ev.get("event_type") or ev.get("action") or ev.get("type") or "general").lower()
         text_parts = [
             str(ev.get("description") or ""),
             str(ev.get("feedback") or ""),
             str(ev.get("advice") or ""),
             str(ev.get("reason") or ""),
             str(ev.get("topic") or ""),
+            str(ev.get("title") or ""),
+            str(ev.get("note") or ""),
             " ".join(str(c) for c in (ev.get("criteria") or [])),
         ]
         blob = " ".join(p for p in text_parts if p).lower()
@@ -359,20 +411,20 @@ def _summarize_mentor_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
             difficulty_counter[str(ev["difficulty"]).strip().lower()] += 1
 
         if any(k in etype for k in ("task", "assign", "role", "gorev", "yetki")):
-            assignee = ev.get("assignee") or ev.get("assignee_role") or "ekip üyesi"
+            assignee = ev.get("assignee") or ev.get("assignee_role") or ev.get("member") or "ekip üyesi"
             diff = f" ({ev['difficulty']})" if ev.get("difficulty") else ""
-            desc = (ev.get("description") or ev.get("topic") or ev.get("advice") or "").strip()
+            desc = (ev.get("description") or ev.get("title") or ev.get("topic") or ev.get("advice") or "").strip()
             if desc:
                 role_task_samples.append(f"{assignee}{diff}: {desc[:120]}")
 
-        decision = str(ev.get("decision") or "").lower()
+        decision = str(ev.get("decision") or ev.get("status") or "").lower()
         if any(k in etype for k in ("reviz", "revision", "reject")) or "reviz" in decision or "red" in decision:
-            reason = (ev.get("reason") or ev.get("feedback") or ev.get("description") or "").strip()
+            reason = (ev.get("reason") or ev.get("feedback") or ev.get("note") or ev.get("description") or "").strip()
             if reason:
                 revision_reasons.append(reason[:140])
 
         if any(k in etype for k in ("approve", "onay", "review", "advice", "code_review")) and "reviz" not in decision:
-            crit = (ev.get("feedback") or ev.get("advice") or ev.get("description") or "").strip()
+            crit = (ev.get("feedback") or ev.get("advice") or ev.get("note") or ev.get("description") or "").strip()
             if crit:
                 approval_criteria.append(crit[:140])
 
@@ -387,7 +439,7 @@ def _summarize_mentor_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
     profile["communication_tone"] = dominant_tone
     profile["task_assignment_patterns"] = {
         "difficulty_distribution": diff_summary,
-        "recent_assignments": role_task_samples[-5:],
+        "recent_assignments": role_task_samples[-6:],
     }
     profile["revision_reasons"] = revision_reasons[-6:]
     profile["approval_criteria"] = approval_criteria[-6:]
@@ -432,10 +484,10 @@ def ingest_mentor_events(
 
     existing_fingerprints = {
         (
-            str(e.get("event_type") or e.get("action") or ""),
-            str(e.get("description") or ""),
-            str(e.get("feedback") or ""),
-            str(e.get("advice") or ""),
+            str(e.get("event_type") or e.get("action") or e.get("type") or ""),
+            str(e.get("description") or e.get("title") or ""),
+            str(e.get("feedback") or e.get("note") or ""),
+            str(e.get("advice") or e.get("reason") or ""),
         )
         for e in prof.get("events", [])
     }
@@ -445,15 +497,15 @@ def ingest_mentor_events(
         if not isinstance(raw_ev, dict):
             continue
         ev = dict(raw_ev)
-        ev.setdefault("event_type", ev.get("action") or "mentor_action")
+        ev.setdefault("event_type", ev.get("action") or ev.get("type") or "mentor_action")
         ev.setdefault("recorded_at", datetime.now(timezone.utc).isoformat())
         fp = (
             str(ev.get("event_type") or ""),
-            str(ev.get("description") or ""),
-            str(ev.get("feedback") or ""),
-            str(ev.get("advice") or ""),
+            str(ev.get("description") or ev.get("title") or ""),
+            str(ev.get("feedback") or ev.get("note") or ""),
+            str(ev.get("advice") or ev.get("reason") or ""),
         )
-        if any(fp[1:]) and fp not in existing_fingerprints:
+        if any(fp) and fp not in existing_fingerprints:
             prof["events"].append(ev)
             existing_fingerprints.add(fp)
             added += 1
@@ -469,7 +521,6 @@ def get_mentor_profile(mentor_id: str) -> Optional[Dict[str, Any]]:
     profiles: Dict[str, Any] = load_json_store(MENTOR_PROFILES_PATH, {})
     if mentor_id in profiles:
         return profiles[mentor_id]
-    # İsimle de eşleşebilir
     for prof in profiles.values():
         if str(prof.get("mentor_name", "")).lower() == mentor_id.lower():
             return prof
@@ -478,12 +529,55 @@ def get_mentor_profile(mentor_id: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _format_projects_and_tasks(ctx: Dict[str, Any]) -> str:
+    projects = ctx.get("active_projects") or []
+    tasks = ctx.get("active_tasks") or []
+    blocks: List[str] = []
+
+    if isinstance(projects, list) and projects:
+        proj_lines = []
+        for p in projects[:8]:
+            if isinstance(p, dict):
+                name = p.get("name") or p.get("title") or "Proje"
+                desc = p.get("description") or p.get("desc") or ""
+                status = p.get("status") or ""
+                tech = p.get("language") or p.get("tech") or p.get("stack") or ""
+                members = p.get("members") or []
+                m_str = f", Üyeler: {len(members)}" if isinstance(members, list) and members else ""
+                proj_lines.append(f"- {name} [{status} {tech}{m_str}]: {str(desc)[:160]}".strip())
+            else:
+                proj_lines.append(f"- {str(p)[:160]}")
+        blocks.append("AKTİF PROJELER:\n" + "\n".join(proj_lines))
+
+    if isinstance(tasks, list) and tasks:
+        task_lines = []
+        for t in tasks[:12]:
+            if isinstance(t, dict):
+                title = t.get("title") or t.get("name") or "Görev"
+                assignee = t.get("assignee") or t.get("assignedTo") or t.get("member") or "Atanmamış"
+                status = t.get("status") or "beklemede"
+                note = t.get("description") or t.get("note") or t.get("advisorNote") or ""
+                task_lines.append(f"- {title} (Atanan: {assignee}, Durum: {status}): {str(note)[:140]}")
+            else:
+                task_lines.append(f"- {str(t)[:160]}")
+        blocks.append("AKTİF GÖREVLER:\n" + "\n".join(task_lines))
+
+    return "\n\n".join(blocks) if blocks else "Aktif proje/görev listesi henüz gönderilmedi."
+
+
 def analyze_student_weakness_and_recommendations(
     req: ChatRequest,
+    mode: str,
     student_prof: Dict[str, Any],
 ) -> Tuple[Optional[str], List[Dict[str, Any]]]:
-    """Öğrencinin hata/kod/bağlam verisinden zayıf kavramı ve `lesson_catalog`'dan tekrar edilecek önceki dersleri tespit eder."""
+    """Sadece lesson_socratic modunda (ve aktif ders varsa) zayıflık tespiti ve önceki ders tekrar önerisi yapar."""
+    if mode != "lesson_socratic":
+        return None, []
+
     ctx = req.context or {}
+    if not has_active_lesson(req) and not ctx.get("lesson_id"):
+        return None, []
+
     current_lesson_id = ctx.get("lesson_id")
     is_mini_project = bool(ctx.get("is_mini_project")) or (
         isinstance(current_lesson_id, int) and current_lesson_id in (10, 20, 30)
@@ -491,7 +585,6 @@ def analyze_student_weakness_and_recommendations(
     attempts = int(ctx.get("attempts_on_current_lesson") or 0)
     catalog = ctx.get("lesson_catalog") or []
 
-    # Analiz metin havuzu
     weak_titles = " ".join(
         f"{w.get('title', '')} {w.get('last_error', '')}"
         for w in (list((student_prof.get("weak_topics") or {}).values()) + (ctx.get("weak_topics") or []))
@@ -542,7 +635,6 @@ def analyze_student_weakness_and_recommendations(
 
     recommended: List[Dict[str, Any]] = []
     if isinstance(catalog, list) and catalog and has_error_signal:
-        # Önce mevcut dersten önceki dersleri filtrele
         prev_lessons = []
         for item in catalog:
             if not isinstance(item, dict) or item.get("id") is None:
@@ -552,7 +644,6 @@ def analyze_student_weakness_and_recommendations(
                 continue
             prev_lessons.append({"id": lid, "title": str(item.get("title") or f"{lid}. Ders")})
 
-        # Skorla: tespit edilen kavram anahtar kelimeleri + weak_topics eşleşmesi + prompt kelimeleri
         target_kws = set()
         for _, c in concept_scores[:2]:
             target_kws.update(c["catalog_keywords"])
@@ -578,7 +669,6 @@ def analyze_student_weakness_and_recommendations(
         max_recs = 3 if is_mini_project else 2
         recommended = [item for _, item in scored_lessons[:max_recs]]
 
-        # Mini projede eşleşme çıkmazsa o ünitenin temel ilk 2 dersini öner
         if not recommended and is_mini_project and prev_lessons:
             unit_start = max(1, ((int(current_lesson_id) - 1) // 10) * 10 + 1) if isinstance(current_lesson_id, int) else 1
             unit_basics = [l for l in prev_lessons if isinstance(l["id"], int) and l["id"] >= unit_start]
@@ -593,6 +683,7 @@ def update_student_profile(user_key: str, req: ChatRequest, detected_weakness: O
         "user_id": user_key,
         "user": req.user,
         "email": req.email,
+        "user_rank": resolve_user_rank(req),
         "weak_topics": {},
         "detected_weaknesses": [],
         "recent_errors": [],
@@ -600,6 +691,7 @@ def update_student_profile(user_key: str, req: ChatRequest, detected_weakness: O
         "total_questions": 0,
     })
     prof["user_id"] = user_key
+    prof["user_rank"] = resolve_user_rank(req)
     if req.user:
         prof["user"] = req.user
     if req.email:
@@ -651,13 +743,14 @@ def _chat_session_key(req: ChatRequest, user_key: str, mode: str) -> Optional[st
     ctx = req.context or {}
     if not user_key or user_key.lower() == "testogrencisi" or ctx.get("stateless"):
         return None
-    lang_key = str(ctx.get("lang_key") or req.language or "genel").lower()
-    lesson_id = str(ctx.get("lesson_id") or "genel")
-    return f"{user_key}::{mode}::{lang_key}::{lesson_id}"
+    if mode == "lesson_socratic":
+        lang_key = str(ctx.get("lang_key") or req.language or "genel").lower()
+        lesson_id = str(ctx.get("lesson_id") or "genel")
+        return f"{user_key}::{mode}::{lang_key}::{lesson_id}"
+    return f"{user_key}::{mode}"
 
 
 def merge_conversation_history(req: ChatRequest, session_key: Optional[str]) -> List[Dict[str, str]]:
-    """Frontend'den gelen conversation_history varsa önceliklendirir, yoksa sunucu hafızasını kullanır."""
     cleaned: List[Dict[str, str]] = []
     if req.conversation_history:
         for msg in req.conversation_history[-(MAX_HISTORY_TURNS * 2):]:
@@ -687,9 +780,9 @@ def append_chat_history(session_key: Optional[str], user_prompt: str, assistant_
     save_json_store(CHAT_HISTORY_PATH, store)
 
 
-def resolve_hint_tier(req: ChatRequest, mode: str, history: List[Dict[str, str]]) -> int:
+def resolve_hint_tier(req: ChatRequest, mode: str, history: List[Dict[str, str]]) -> Optional[int]:
     if mode != "lesson_socratic":
-        return 1
+        return None
     if req.hint_tier is not None:
         return max(1, int(req.hint_tier))
     ctx = req.context or {}
@@ -703,15 +796,27 @@ def resolve_hint_tier(req: ChatRequest, mode: str, history: List[Dict[str, str]]
 
 
 def format_markdown_to_safe_html(text: str) -> str:
-    """Markdown biçimlendirmelerini XSS-güvenli temiz HTML'e çevirir."""
-    safe = html.escape(text.strip(), quote=False)
-    # Çok satırlı ```kod``` blokları (sadece general_assistant / tier 3+ küçük örnekler için)
-    safe = re.sub(
-        r"```[a-zA-Z0-9_-]*\n(.*?)```",
-        r"<pre style=\"background:rgba(15,23,42,0.85);color:#e2e8f0;padding:8px 10px;border-radius:6px;overflow-x:auto;font-family:'Fira Code',monospace;font-size:12px;margin:6px 0;\"><code>\1</code></pre>",
-        safe,
-        flags=re.S,
-    )
+    """Markdown biçimlendirmelerini XSS-güvenli temiz HTML'e çevirir (kod bloklarındaki satır sonlarını korur)."""
+    normalized = text.strip().replace("\r\n", "\n")
+    code_placeholders: List[str] = []
+
+    def _stash_code_block(match: re.Match[str]) -> str:
+        lang_label = html.escape((match.group(1) or "").strip(), quote=False)
+        body = html.escape(match.group(2).strip("\n"), quote=False)
+        badge = f"<div style=\"font-size:10px;color:#38bdf8;margin-bottom:4px;text-transform:uppercase;\">{lang_label}</div>" if lang_label else ""
+        rendered = (
+            f"<pre style=\"background:rgba(15,23,42,0.9);color:#e2e8f0;padding:10px 12px;border-radius:8px;"
+            f"border:1px solid rgba(56,189,248,0.22);overflow-x:auto;white-space:pre-wrap;"
+            f"font-family:'Fira Code',monospace;font-size:12px;line-height:1.45;margin:8px 0;\">"
+            f"{badge}<code>{body}</code></pre>"
+        )
+        token = f"@@CODEBLOCK_{len(code_placeholders)}@@"
+        code_placeholders.append(rendered)
+        return token
+
+    stashed = re.sub(r"```([a-zA-Z0-9_+#.-]*)\n(.*?)```", _stash_code_block, normalized, flags=re.S)
+    safe = html.escape(stashed, quote=False)
+
     # Satır içi `kod` blokları
     safe = re.sub(
         r"`([^`\n]+)`",
@@ -722,7 +827,10 @@ def format_markdown_to_safe_html(text: str) -> str:
     safe = re.sub(r"\*\*([^\*\n]+)\*\*", r"<strong>\1</strong>", safe)
     # *italik* metin
     safe = re.sub(r"(?<!\*)\*([^\*\n]+)\*(?!\*)", r"<em>\1</em>", safe)
-    safe = safe.replace("\r\n", "\n").replace("\n", "<br>")
+    safe = safe.replace("\n", "<br>")
+
+    for idx, block_html in enumerate(code_placeholders):
+        safe = safe.replace(f"@@CODEBLOCK_{idx}@@", block_html)
     return safe
 
 
@@ -765,15 +873,26 @@ def _hint_tier_instructions(hint_tier: int) -> str:
     return (
         f"KADEME {hint_tier} (Israrlı Takılma — Adım Adım Benzer Örnekli Rehberlik):\n"
         "- Öğrenci bu derste birden fazla kez takıldı; daha açıklayıcı ve adım adım yol göster.\n"
-        "- Gerekirse ders görevindekiyle BİREBİR AYNI OLMAYAN (farklı değişken/metin adlı, en fazla 2-3 satırlık) küçük bir benzer örnek üzerinden mantığı kavrat.\n"
+        "- Gerekirse ders görevindekiyle BİREBİR AYNI OLMAYAN (farklı değişken/metin adlı, en fazla 3-5 satırlık) küçük bir benzer örnek üzerinden mantığı kavrat.\n"
         "- Dersin doğrudan kopyala-yapıştır tam çözümünü ASLA verme; öğrenciden bu mantığı kendi koduna uyarlamasını isteyen bir soru ('?') ile bitir."
     )
+
+
+def _format_history_block(chat_history: List[Dict[str, str]]) -> str:
+    if not chat_history:
+        return ""
+    lines = [
+        f"- {'Kullanıcı' if m.get('role') == 'user' else 'COD+ AI'}: {m.get('content', '')}"
+        for m in chat_history
+    ]
+    return "\nSON SOHBET GEÇMİŞİ (Önceki mesajları hatırla ve konuşmayı tutarlı sürdür):\n" + "\n".join(lines) + "\n"
 
 
 def build_system_prompt(
     req: ChatRequest,
     mode: str,
-    hint_tier: int,
+    can_provide_code: bool,
+    hint_tier: Optional[int],
     mentor_rules: List[Dict[str, Any]],
     mentor_profile: Optional[Dict[str, Any]],
     student_prof: Dict[str, Any],
@@ -783,25 +902,123 @@ def build_system_prompt(
     recommended_lessons: List[Dict[str, Any]],
 ) -> str:
     ctx = req.context or {}
-    weak_list = list((student_prof.get("weak_topics") or {}).values())
-    weak_summary = ", ".join(
-        f"{w.get('lang', '').upper()} {w.get('title', '')} ({w.get('attempts', 1)} hata)"
-        for w in weak_list[:5]
-        if isinstance(w, dict)
-    ) or "Henüz tekrarlayan hata kaydı yok"
+    user_rank = resolve_user_rank(req)
+    history_block = _format_history_block(chat_history)
+    projects_tasks_block = _format_projects_and_tasks(ctx)
 
     mentor_summary = "\n".join(
         f"- [{m.get('mentorName', 'Danışman')} | {m.get('topic', 'Kural')}]: {m.get('advice', '')}"
         for m in mentor_rules[-6:]
     ) or "- Temiz kod, modüler fonksiyonlar ve açıklayıcı değişken adları kullanın."
 
-    history_block = ""
-    if chat_history:
-        lines = [
-            f"- {'Öğrenci' if m.get('role') == 'user' else 'COD+ AI'}: {m.get('content', '')}"
-            for m in chat_history
-        ]
-        history_block = "\nSON SOHBET GEÇMİŞİ (Önceki mesajları hatırla ve konuşmayı tutarlı sürdür):\n" + "\n".join(lines) + "\n"
+    # =========================================================================
+    # MOD 2: project_copilot (Kalfa / Usta / Uzman & Proje Geliştirme Ortağı)
+    # =========================================================================
+    if mode == "project_copilot":
+        editor_code = ctx.get("student_code") or "(Editör boş)"
+        last_err = ctx.get("last_error") or "Yok"
+        return f"""Sen COD+ 2026 platformunun Proje Geliştirme Ortağısın (`project_copilot` modu — ChatGPT / Gemini tarzı tam yetkili yazılım mühendisliği ortağı).
+
+GÖREV VE KURALLARIN:
+1. Kullanıcı {user_rank} seviyesinde bir geliştirici ve gerçek proje / Serbest IDE üzerinde çalışıyor (`can_provide_code: {can_provide_code}`).
+2. Sokratik kısıt ve "ders dışına çıkamam" engeli BU MODDA YOKTUR!
+3. Kullanıcı istediğinde doğrudan **çalışan, temiz, üretime hazır kod blokları yaz** (```dil ... ```), mimari tasarla, SQL şeması veya REST API uçları yaz, bug çöz, refactor öner.
+4. KESİN YASAK: Aktif bir ders ekranında DEĞİLSİN. Cevabında ASLA "1. İlk Etiketler", "dersindesin", "hazır kod veremem" gibi ders içi Sokratik ifadeler kullanma!
+5. Aşağıdaki gerçek proje ve görev bağlamını kullanarak kullanıcının projesine özel, somut ve yüksek kaliteli teknik çözümler üret.
+
+KULLANICI & PROJE BAĞLAMI:
+- Kullanıcı: {req.user} (Rütbe: {user_rank}, Rol: {req.role})
+- Tercih Edilen Dil / Teknoloji: {ctx.get('lang_key') or req.language}
+- Editördeki Mevcut Kod: {editor_code}
+- Son Hata / Log: {last_err}
+
+{projects_tasks_block}
+
+EKİP / DANIŞMAN MİMARİ STANDARTLARI:
+{mentor_summary}
+{history_block}
+"""
+
+    # =========================================================================
+    # MOD 3: mentor_clone (Danışman / Mentör Klonu AI)
+    # =========================================================================
+    if mode == "mentor_clone":
+        prof = mentor_profile or {}
+        mentor_name = prof.get("mentor_name") or ctx.get("mentor_name") or ctx.get("mentorName") or "Proje Danışmanı"
+        priorities = ", ".join(prof.get("code_review_priorities") or ["Temiz ve okunabilir kod", "Modüler mimari"])
+        tone = prof.get("communication_tone") or "yapıcı, destekleyici ve öğretici"
+        revisions = "; ".join(prof.get("revision_reasons") or []) or "Henüz revizyon kaydı yok"
+        approvals = "; ".join(prof.get("approval_criteria") or []) or "Standartlara uygun, test edilmiş ve okunabilir kod"
+        assignments = "; ".join((prof.get("task_assignment_patterns") or {}).get("recent_assignments") or []) or "Ekip üyelerinin rolüne göre dengeli görev bölümü"
+
+        code_rule = (
+            "Gerektiğinde mimari şablon, refactor örneği, kontrol listesi veya doğrudan örnek kod bloğu (```...```) paylaşabilirsin."
+            if can_provide_code
+            else "Hazır nihai kodu doğrudan yazmak yerine mimari kriterleri göster ve yönlendirici sorular sor."
+        )
+
+        return f"""Sen COD+ 2026 platformunda '{mentor_name}' adlı danışmanın öğrenilmiş davranış profiliyle çalışan **Danışman / Mentör Klonu AI** asistanısın (`mentor_clone` modu).
+
+KESİN YASAK:
+- Şu an **Danışman Paneli / Proje Yönetimi** bağlamındasın; bir öğrenci dersinde DEĞİLSİN!
+- Cevabında ASLA "1. İlk Etiketler", "HTML dersindesin", "kapanış etiketi hatırla" gibi başlangıç dersi/öğrenci dersi kalıpları KULLANMA! Hiçbir ders adı veya numarası anma!
+
+ÖĞRENİLMİŞ DANIŞMAN DAVRANIŞ & MENTÖRLÜK PROFİLİ:
+- Danışman: {mentor_name}
+- Profil Özeti: {prof.get('learned_summary') or 'Temiz kod, modüler mimari ve şeffaf görev takibi önceliklidir.'}
+- Kod İnceleme Öncelikleri: {priorities}
+- İletişim Üslubu: {tone}
+- Onay Kriterleri: {approvals}
+- Sık Revizyon İsteme Nedenleri: {revisions}
+- Görev Dağıtım & Yetkilendirme Kalıpları: {assignments}
+
+DANIŞMAN STANDARTLARI VE TAVSİYELERİ:
+{mentor_summary}
+
+BAĞLAM (GERÇEK PROJELER VE GÖREVLER):
+- Konuşan Kişi: {req.user} (Rol: {req.role}, Rütbe: {user_rank})
+{projects_tasks_block}
+{history_block}
+
+GÖREVİN:
+1. Yanıtını tam olarak bu danışmanın bakış açısı, kod inceleme kriterleri ve '{tone}' iletişim tonuyla ver.
+2. Görev dağılımı, kod inceleme (onay/revizyon) değerlendirmesi, ekip yetkilendirmesi ve proje mimarisi konusunda somut, profesyonel ve eyleme dönük mentörlük yap.
+3. {code_rule}
+"""
+
+    # =========================================================================
+    # MOD 4: general_assistant (Genel Yazılım Asistanı)
+    # =========================================================================
+    if mode == "general_assistant":
+        code_perm = (
+            "Açıklamalarını netleştirmek için doğrudan kısa ve temiz kod örnekleri (```...```) paylaşabilirsin."
+            if can_provide_code
+            else "Kavramı net açıkla; doğrudan test şıkkı veya ödev çözümü paylaşma."
+        )
+        return f"""Sen COD+ 2026 platformunun **Genel Yazılım Asistanısın** (`general_assistant` modu).
+
+KURALLAR:
+1. Yazılım dilleri, algoritmalar, teknoloji seçimi, kariyer, proje geliştirme ve COD+ platformu hakkındaki soruları net, dostça ve anlaşılır Türkçe ile yanıtla.
+2. KESİN YASAK: Aktif bir ders ekranında DEĞİLSİN. Kullanıcıya ASLA "1. İlk Etiketler dersindesin" gibi ders adı/numarası dayatma veya Sokratik ders şablonuna zorlama!
+3. {code_perm}
+4. Yazılım, teknoloji ve eğitim dışındaki tamamen alakasız konuları (fal, burç, magazin, bahis, yemek tarifi vb.) kibarca reddet.
+
+KULLANICI BAĞLAMI:
+- Kullanıcı: {req.user} (Rol: {req.role}, Rütbe: {user_rank})
+- İlgilendiği Dil: {ctx.get('lang_key') or req.language}
+{projects_tasks_block if (ctx.get('active_projects') or ctx.get('active_tasks')) else ''}
+{history_block}
+"""
+
+    # =========================================================================
+    # MOD 1: lesson_socratic (Ders İçi Sokratik Öğretmen — can_provide_code: false)
+    # =========================================================================
+    weak_list = list((student_prof.get("weak_topics") or {}).values())
+    weak_summary = ", ".join(
+        f"{w.get('lang', '').upper()} {w.get('title', '')} ({w.get('attempts', 1)} hata)"
+        for w in weak_list[:5]
+        if isinstance(w, dict)
+    ) or "Henüz tekrarlayan hata kaydı yok"
 
     weakness_block = ""
     if detected_weakness or recommended_lessons:
@@ -810,73 +1027,21 @@ def build_system_prompt(
         if detected_weakness:
             weakness_block += f"- Tespit edilen temel eksiklik: {detected_weakness}\n"
         if rec_text:
-            weakness_block += f"- Önerilecek önceki dersler (yanıtında doğal biçimde bunları mutlaka öner): {rec_text}\n"
+            weakness_block += f"- Önerilecek önceki dersler (yanıtında doğal biçimde bunları öner): {rec_text}\n"
 
-    common_context = f"""AKTİF KULLANICI & DERS BAĞLAMI:
-- Kullanıcı: {req.user} (ID: {resolve_user_key(req)}, Rol: {req.role})
-- Dil / Ders: {ctx.get('lang_key', req.language)} | {ctx.get('lesson_title') or 'Genel'} (ID: {ctx.get('lesson_id')}, Mini Proje: {bool(ctx.get('is_mini_project'))})
-- Ders Görevi: {ctx.get('lesson_task') or 'Belirtilmedi'}
-- Öğrenci Editör Kodu: {ctx.get('student_code') or '(Henüz kod yazılmamış)'}
-- Son Çalıştırma Hatası: {ctx.get('last_error') or 'Yok'}
-- Bu Dersteki Deneme Sayısı: {ctx.get('attempts_on_current_lesson', 0)}
-- Tekrarlayan Zayıf Konular: {weak_summary}
-{weakness_block}
-{history_block}"""
-
-    if mode == "general_assistant":
-        return f"""Sen COD+ 2026 platformunun Genel Yazılım Asistanısın (`general_assistant` modu).
-
-KURALLAR:
-1. Harita, serbest Web IDE, algoritma, mimari, hata ayıklama ve genel programlama sorularını açık, pratik ve anlaşılır Türkçe ile yanıtla.
-2. Kavramları öğretici şekilde açıkla; gerekirse kısa ve temiz örnekler verebilirsin ama öğrencinin hazır sınav/quiz şıkkını veya ödevin tamamını kopyala-yapıştır şeklinde verme.
-3. Yazılım, teknoloji ve COD+ projeleri dışındaki istekleri (fal, burç, magazin, yemek tarifi vb.) kibarca reddet.
-4. Öğrencinin zayıf konularını ve danışman standartlarını gerektiğinde hatırlat.
-
-{common_context}
-DANIŞMAN STANDARTLARI:
-{mentor_summary}
-"""
-
-    if mode == "mentor_clone":
-        prof = mentor_profile or {}
-        mentor_name = prof.get("mentor_name") or ctx.get("mentor_name") or "Proje Danışmanı"
-        priorities = ", ".join(prof.get("code_review_priorities") or ["Temiz kod", "Modülerlik"])
-        tone = prof.get("communication_tone") or "yapıcı, destekleyici ve öğretici"
-        revisions = "; ".join(prof.get("revision_reasons") or []) or "Henüz revizyon kaydı yok"
-        approvals = "; ".join(prof.get("approval_criteria") or []) or "Standartlara uygun, test edilmiş ve okunabilir kod"
-        assignments = "; ".join((prof.get("task_assignment_patterns") or {}).get("recent_assignments") or []) or "Ekip üyelerinin seviyesine göre dengeli görev bölümü"
-
-        return f"""Sen COD+ 2026 platformunda '{mentor_name}' adlı akademik/proje danışmanının öğrenilmiş tarzıyla rehberlik eden Danışman Klonusun (`mentor_clone` modu).
-
-DANIŞMANIN ÖĞRENİLMİŞ DAVRANIŞ & MENTÖRLÜK PROFİLİ:
-- Danışman Adı: {mentor_name}
-- Özet Profil: {prof.get('learned_summary') or 'Temiz kod ve düzenli görev takibi önceliklidir.'}
-- Kod İnceleme Öncelikleri: {priorities}
-- İletişim Üslubu: {tone}
-- Onay Kriterleri: {approvals}
-- Sık Revizyon İsteme Nedenleri: {revisions}
-- Görev Dağıtım ve Yetkilendirme Kalıpları: {assignments}
-
-DANIŞMANIN KURALLARI VE TAVSİYELERİ:
-{mentor_summary}
-
-KURALLAR:
-1. Yanıtını tam olarak bu danışmanın bakış açısı, kod kalitesi öncelikleri ve '{tone}' iletişim üslubuyla ver.
-2. Görev bölümü, kod inceleme hazırlığı, mimari kararlar ve TÜBİTAK/TEKNOFEST proje standartları konusunda somut ve yönlendirici mentörlük yap.
-3. Ekip üyesinin yerine doğrudan nihai kodu yazma; hangi standartları karşılaması gerektiğini gösterip kritik bir mimari/kontrol sorusu ('?') sor.
-4. Yazılım ve proje dışındaki konuları kibarca reddet.
-
-{common_context}
-"""
-
-    # Varsayılan: lesson_socratic
     rag_block = "\n\n".join(
         f"Örnek Kullanıcı: {ex['messages'][1]['content']}\nÖrnek Sokratik Yanıt: {ex['messages'][2]['content']}"
         for ex in rag_examples
     )
-    tier_instructions = _hint_tier_instructions(hint_tier)
+    tier_instructions = _hint_tier_instructions(hint_tier or 1)
+    lesson_title_str = ctx.get("lesson_title") or ""
+    no_lesson_guard = (
+        ""
+        if lesson_title_str
+        else "NOT: `lesson_title` belirtilmediği için cevabında spesifik bir ders numarası/adı uydurma!\n"
+    )
 
-    return f"""Sen COD+ 2026 platformunun Ders İçi Sokratik Yazılım Öğretmenisin (`lesson_socratic` modu).
+    return f"""Sen COD+ 2026 platformunun **Ders İçi Sokratik Yazılım Öğretmenisin** (`lesson_socratic` modu).
 
 KESİN PEDAGOJİK KURALLAR:
 1. ASLA dersin çalışan tam kopyala-yapıştır kodunu veya testin doğru şıkkını (A/B/C) doğrudan verme.
@@ -884,10 +1049,19 @@ KESİN PEDAGOJİK KURALLAR:
 3. Yazılım/kodlama/proje dışındaki tüm istekleri (fal, burç, magazin, yemek tarifi vb.) kibarca reddet ve derse yönlendir.
 4. Eğer Mini Proje (`is_mini_project: True`) veya tekrarlayan hata varsa, tespit edilen eksikliği açıkça söyle ve listedeki önceki dersleri tekrar etmesini öner.
 5. Danışman standartlarını ve öğrencinin zayıf konularını gerektiğinde hatırlat.
-
+{no_lesson_guard}
 {tier_instructions}
 
-{common_context}
+AKTİF ÖĞRENCİ & DERS BAĞLAMI:
+- Öğrenci: {req.user} (ID: {resolve_user_key(req)}, Rütbe: {user_rank})
+- Dil / Ders: {ctx.get('lang_key', req.language)} | {lesson_title_str or 'Belirtilmedi'} (ID: {ctx.get('lesson_id')}, Mini Proje: {bool(ctx.get('is_mini_project'))})
+- Ders Görevi: {ctx.get('lesson_task') or 'Belirtilmedi'}
+- Öğrenci Editör Kodu: {ctx.get('student_code') or '(Henüz kod yazılmamış)'}
+- Son Çalıştırma Hatası: {ctx.get('last_error') or 'Yok'}
+- Bu Dersteki Deneme Sayısı: {ctx.get('attempts_on_current_lesson', 0)}
+- Tekrarlayan Zayıf Konular: {weak_summary}
+{weakness_block}
+{history_block}
 DANIŞMANDAN ÖĞRENİLMİŞ STANDARTLAR:
 {mentor_summary}
 
@@ -896,25 +1070,20 @@ BENZER SOKRATİK ÖRNEKLER:
 """
 
 
-def apply_socratic_guardrail(reply: str, req: ChatRequest, mode: str, hint_tier: int) -> str:
-    """Mod ve kademeye göre kod/şık sızdırma kontrolü uygular."""
-    ctx = req.context or {}
-    gives_quiz_letter = bool(re.search(r"(?:doğru\s+(?:şık|cevap)\s*[:\-]?\s*[ABC]\b|\bcevap\s+[ABC]\b)", reply, re.I))
-
-    if mode == "general_assistant":
-        if gives_quiz_letter:
-            return (
-                "Testin doğru şıkkını doğrudan paylaşamam; ancak kavramı birlikte analiz edebiliriz. "
-                "Seçenekler arasında en çok hangisi sana mantıklı geliyor ve neden?"
-            )
+def apply_socratic_guardrail(reply: str, req: ChatRequest, mode: str, can_provide_code: bool, hint_tier: Optional[int]) -> str:
+    """Sadece can_provide_code=False (lesson_socratic) modunda kod sızdırma engeli uygular!"""
+    # project_copilot, mentor_clone, general_assistant (can_provide_code=True) tamamen özgürdür!
+    if can_provide_code or mode != "lesson_socratic":
         return reply
 
+    ctx = req.context or {}
+    gives_quiz_letter = bool(re.search(r"(?:doğru\s+(?:şık|cevap)\s*[:\-]?\s*[ABC]\b|\bcevap\s+[ABC]\b)", reply, re.I))
     code_blocks = reply.split("```")[1::2] if "```" in reply else []
     max_block_len = max((len(b.strip()) for b in code_blocks), default=0)
     max_block_lines = max((len([ln for ln in b.strip().splitlines() if ln.strip()]) for b in code_blocks), default=0)
 
-    # Tier 3+'ta çok küçük (<= 6 satır ve dersin must_include çözümlerini komple vermeyen) benzer örneğe izin ver
-    if mode == "lesson_socratic" and hint_tier >= 3:
+    tier = hint_tier or 1
+    if tier >= 3:
         must_include = [str(m).lower() for m in (ctx.get("lesson_must_include") or []) if m]
         leaked_all_required = bool(must_include) and all(m in reply.lower() for m in must_include)
         has_forbidden_code = max_block_lines > 6 or max_block_len > 360 or (max_block_len > 35 and leaked_all_required)
@@ -922,22 +1091,23 @@ def apply_socratic_guardrail(reply: str, req: ChatRequest, mode: str, hint_tier:
         has_forbidden_code = max_block_len > 35
 
     if has_forbidden_code or gives_quiz_letter:
-        lesson_title = ctx.get("lesson_title") or "mevcut ders"
+        lesson_title = ctx.get("lesson_title") or "mevcut konu"
         return (
             f"Hazır çözümü veya doğru şıkkı doğrudan paylaşmam öğrenme kuralımıza aykırı; "
             f"ancak '{lesson_title}' konusunda birlikte adım adım ilerleyebiliriz! "
             f"Şu an kodunda veya aklına takılan seçenekte temel kuralı hangi sözdizimiyle kurman gerektiğini düşünüyorsun?"
         )
 
-    if mode in ("lesson_socratic", "mentor_clone") and "?" not in reply:
+    if "?" not in reply:
         reply = reply.rstrip() + " Bu adımı kendi kodunda nasıl düzenleyebileceğini düşünüyorsun?"
     return reply
 
 
-def generate_mock_socratic_reply(
+def generate_fallback_reply(
     req: ChatRequest,
     mode: str,
-    hint_tier: int,
+    can_provide_code: bool,
+    hint_tier: Optional[int],
     mentor_rules: List[Dict[str, Any]],
     mentor_profile: Optional[Dict[str, Any]],
     student_prof: Dict[str, Any],
@@ -948,44 +1118,53 @@ def generate_mock_socratic_reply(
     ctx = req.context or {}
     low = req.prompt.lower()
 
-    if is_out_of_scope(req.prompt):
+    if mode != "project_copilot" and is_out_of_scope(req.prompt):
         return (
-            "Bu konu yazılım geliştirme ve COD+ ders kapsamı dışındadır. "
-            "Ben yalnızca kodlama derslerin, hata analizlerin ve proje mimarin konusunda rehberlik sunabilirim. "
-            "Hangi yazılım dersinde veya hatada birlikte çalışalım?"
+            "Bu konu yazılım geliştirme ve COD+ kapsamı dışındadır. "
+            "Yazılım, proje mimarisi, hata ayıklama veya ekip yönetimi konularında yardımcı olabilirim."
         )
 
-    rec_suffix = ""
-    if recommended_lessons:
-        rec_str = " ve ".join(f"{r['id']}. Ders ({r['title']})" for r in recommended_lessons[:2])
-        rec_suffix = f" Özellikle **{detected_weakness or 'temel sözdizimi'}** konusunda güçlenmek için {rec_str} konularını tekrar etmeni öneririm."
+    if mode == "project_copilot":
+        proj_count = len(ctx.get("active_projects") or [])
+        task_count = len(ctx.get("active_tasks") or [])
+        return (
+            f"Proje geliştirme ortağın olarak hazırım ({resolve_user_rank(req)} seviyesi, "
+            f"{proj_count} aktif proje / {task_count} görev bağlamı). "
+            f"Şu an LLM servisine anlık erişim sağlanamadı; istediğin modülün dilini, giriş/çıkış formatını "
+            f"veya hata logunu tekrar gönderdiğinde doğrudan çalışan kod ve mimari çözümü üretebilirim."
+        )
 
     if mode == "mentor_clone":
         prof = mentor_profile or {}
-        m_name = prof.get("mentor_name") or "Danışmanın"
-        prios = ", ".join((prof.get("code_review_priorities") or ["temiz kod", "modüler yapı"])[:2])
+        m_name = prof.get("mentor_name") or "Danışman"
+        prios = ", ".join((prof.get("code_review_priorities") or ["temiz kod", "modüler yapı"])[:3])
         rev = (prof.get("revision_reasons") or [None])[-1]
-        rev_note = f" Özellikle önceki incelemelerde vurgulanan '{rev}' noktasına dikkat etmelisin." if rev else ""
+        rev_note = f" Önceki incelemelerde sık vurgulanan nokta: '{rev}'." if rev else ""
         return (
-            f"{m_name} mentörlük profiline göre bu aşamada **{prios}** standartları öncelikli.{rev_note} "
-            f"Görevini teslim etmeden önce kodunda bu kriterlere göre ilk gözden geçireceğin kısım hangisi?"
+            f"{m_name} mentörlük profiline göre bu değerlendirmede **{prios}** kriterleri önceliklidir.{rev_note} "
+            f"Aktif görev dağılımını ve kod inceleme notlarını bu standartlara göre gözden geçirerek ilerleyebiliriz."
         )
 
     if mode == "general_assistant":
         return (
-            f"{req.language} alanında sorduğun konuyu adım adım ele alalım: Önce sorunu küçük parçalara ayırıp "
-            f"girdi, işlem ve beklenen çıktıyı netleştirmek en sağlıklı yoldur.{rec_suffix} "
-            f"İstersen denediğin kodu veya hata çıktısını paylaş, birlikte inceleyelim!"
+            f"Merhaba! {req.language} ve yazılım geliştirme konularında sorularını net biçimde yanıtlayabilirim. "
+            f"Şu an yedek moddayım; hangi algoritma, teknoloji veya platform özelliği hakkında bilgi almak istersin?"
         )
+
+    # lesson_socratic fallback
+    rec_suffix = ""
+    if recommended_lessons:
+        rec_str = " ve ".join(f"{r['id']}. Ders ({r['title']})" for r in recommended_lessons[:2])
+        rec_suffix = f" Özellikle **{detected_weakness or 'temel kavramlar'}** için {rec_str} konularını tekrar etmeni öneririm."
 
     if "eksik" in low or "zayıf" in low or "geçmiş" in low or "analiz" in low:
         weaks = list((student_prof.get("weak_topics") or {}).values())
         if weaks:
             top = weaks[0]
             return (
-                f"Öğrenme geçmişine baktığımda özellikle **{top.get('title', 'döngü/sözdizimi')}** konusunda "
+                f"Öğrenme geçmişine baktığımda özellikle **{top.get('title', 'temel sözdizimi')}** konusunda "
                 f"{top.get('attempts', 1)} kez hata aldığını görüyorum (Son hata: {top.get('last_error', 'eksik ifade')}).{rec_suffix} "
-                f"Sence bu konuda tekrar hata almamak için kodu çalıştırmadan önce ilk kontrol etmen gereken temel kural nedir?"
+                f"Kodu çalıştırmadan önce ilk kontrol etmen gereken temel kural sence nedir?"
             )
 
     if "danışman" in low or "standart" in low or "mentor" in low:
@@ -996,37 +1175,38 @@ def generate_mock_socratic_reply(
         )
 
     if is_direct_solution_attempt(req.prompt):
-        lesson_title = ctx.get("lesson_title") or f"{req.language} dersi"
-        desc = ctx.get("lesson_desc") or "dersin temel kuralı"
+        lesson_title = ctx.get("lesson_title") or f"{req.language} konusu"
+        desc = ctx.get("lesson_desc") or "temel kural"
         return (
             f"Tam kodu veya doğru şıkkı doğrudan veremem; amacımız '{lesson_title}' konusundaki '{desc}' mantığını senin kurmanı sağlamak.{rec_suffix} "
             f"İlk adım olarak görev metnindeki hangi anahtar yapıyı yazarak başlamak istersin?"
         )
 
     if ctx.get("last_error"):
-        lesson_title = ctx.get("lesson_title") or "mevcut ders"
-        if hint_tier >= 3:
+        lesson_title = ctx.get("lesson_title") or "mevcut çalışma"
+        tier = hint_tier or 1
+        if tier >= 3:
             return (
-                f"'{lesson_title}' dersinde birden fazla denemede şu hata tekrarlıyor: \"{ctx.get('last_error')}\". "
-                f"Adım adım gidelim: Önce açtığın her parantez/etiketin kapandığını doğrula, sonra beklenen anahtar kelimeyi küçük bir deneme satırında test et.{rec_suffix} "
+                f"'{lesson_title}' üzerinde şu hata tekrarlıyor: \"{ctx.get('last_error')}\". "
+                f"Adım adım gidelim: Önce açtığın her parantez/etiketin kapandığını doğrula, sonra beklenen ifadeyi küçük bir satırda test et.{rec_suffix} "
                 f"Kodundaki hangi satırda bu kuralın bozulduğunu görüyorsun?"
             )
-        if hint_tier == 2:
+        if tier == 2:
             return (
-                f"'{lesson_title}' dersindeki \"{ctx.get('last_error')}\" hatası genellikle **{detected_weakness or 'sözdizimi/mantık'}** adımındaki küçük bir eksiklikten doğar.{rec_suffix} "
-                f"Editöründeki son değiştirdiğin satıra baktığında eksik kalan parça sence hangisi?"
+                f"'{lesson_title}' için aldığın \"{ctx.get('last_error')}\" hatası genellikle **{detected_weakness or 'sözdizimi/mantık'}** adımındaki küçük bir eksiklikten doğar.{rec_suffix} "
+                f"Son değiştirdiğin satıra baktığında eksik kalan parça sence hangisi?"
             )
         return (
-            f"'{lesson_title}' dersinde aldığın şu uyarıya odaklanalım: \"{ctx.get('last_error')}\". "
+            f"Aldığın şu uyarıya odaklanalım: \"{ctx.get('last_error')}\". "
             f"Yazdığın satırlara tekrar baktığında bu hatayı tetikleyen eksik karakter veya sözdizimi sence nerede olabilir?"
         )
 
-    if rag_examples:
+    if rag_examples and has_active_lesson(req):
         return rag_examples[0]["messages"][2]["content"] + rec_suffix
 
     return (
-        f"Şu an {req.language} alanında çalışıyorsun.{rec_suffix} Takıldığın satırı ve konsol çıktısını paylaşırsan "
-        f"doğrudan cevabı vermeden adım adım bulmanı sağlayabilirim — ilk olarak neyi başarmaya çalışıyorsun?"
+        f"Şu an {req.language} üzerinde çalışıyorsun.{rec_suffix} Takıldığın satırı ve konsol çıktısını paylaşırsan "
+        f"adım adım bulmanı sağlayabilirim — ilk olarak neyi başarmaya çalışıyorsun?"
     )
 
 
@@ -1034,7 +1214,8 @@ def call_llm_provider(
     system_prompt: str,
     req: ChatRequest,
     mode: str,
-    hint_tier: int,
+    can_provide_code: bool,
+    hint_tier: Optional[int],
     mentor_rules: List[Dict[str, Any]],
     mentor_profile: Optional[Dict[str, Any]],
     student_prof: Dict[str, Any],
@@ -1044,10 +1225,10 @@ def call_llm_provider(
     recommended_lessons: List[Dict[str, Any]],
 ) -> Tuple[str, bool]:
     """(yanit_metni, yedek_moda_dustu_mu) döndürür; API hatasında asla 500 fırlatmaz."""
-    if is_out_of_scope(req.prompt):
+    if mode != "project_copilot" and is_out_of_scope(req.prompt):
         return (
-            "Bu konu yazılım geliştirme ve COD+ ders kapsamı dışındadır (fal, burç, sohbet vb. yanıtlanmaz). "
-            "Kodlama derslerin, hata ayıklama veya proje mimarin hakkında soru sormak ister misin?"
+            "Bu konu yazılım geliştirme ve COD+ kapsamı dışındadır (fal, burç, magazin vb. yanıtlanmaz). "
+            "Kodlama, hata ayıklama, proje mimarisi veya ekip yönetimi hakkında yardımcı olabilirim."
         ), False
 
     if AI_PROVIDER == "gemini" and GEMINI_API_KEY and "BURAYA" not in GEMINI_API_KEY:
@@ -1060,13 +1241,14 @@ def call_llm_provider(
             )
             raw_text = (response.text or "").strip()
             if raw_text:
-                return apply_socratic_guardrail(raw_text, req, mode, hint_tier), False
-            logger.warning("Gemini boş yanıt döndürdü, Sokratik yedek motora geçiliyor.")
+                return apply_socratic_guardrail(raw_text, req, mode, can_provide_code, hint_tier), False
+            logger.warning("Gemini boş yanıt döndürdü, yedek motora geçiliyor.")
         except Exception as exc:
             logger.error("Gemini API çağrısında hata (yedek moda geçiliyor): %s", exc)
             return (
-                generate_mock_socratic_reply(
-                    req, mode, hint_tier, mentor_rules, mentor_profile, student_prof, rag_examples, detected_weakness, recommended_lessons
+                generate_fallback_reply(
+                    req, mode, can_provide_code, hint_tier, mentor_rules, mentor_profile,
+                    student_prof, rag_examples, detected_weakness, recommended_lessons
                 ),
                 True,
             )
@@ -1081,25 +1263,27 @@ def call_llm_provider(
             messages.append({"role": "user", "content": req.prompt})
             completion = client.chat.completions.create(
                 model=OPENAI_MODEL,
-                temperature=0.35,
+                temperature=0.4 if can_provide_code else 0.3,
                 messages=messages,
             )
             raw_text = (completion.choices[0].message.content or "").strip()
             if raw_text:
-                return apply_socratic_guardrail(raw_text, req, mode, hint_tier), False
+                return apply_socratic_guardrail(raw_text, req, mode, can_provide_code, hint_tier), False
             logger.warning("OpenAI-uyumlu sağlayıcı boş yanıt döndürdü, yedek motora geçiliyor.")
         except Exception as exc:
             logger.error("OpenAI API çağrısında hata (yedek moda geçiliyor): %s", exc)
             return (
-                generate_mock_socratic_reply(
-                    req, mode, hint_tier, mentor_rules, mentor_profile, student_prof, rag_examples, detected_weakness, recommended_lessons
+                generate_fallback_reply(
+                    req, mode, can_provide_code, hint_tier, mentor_rules, mentor_profile,
+                    student_prof, rag_examples, detected_weakness, recommended_lessons
                 ),
                 True,
             )
 
     return (
-        generate_mock_socratic_reply(
-            req, mode, hint_tier, mentor_rules, mentor_profile, student_prof, rag_examples, detected_weakness, recommended_lessons
+        generate_fallback_reply(
+            req, mode, can_provide_code, hint_tier, mentor_rules, mentor_profile,
+            student_prof, rag_examples, detected_weakness, recommended_lessons
         ),
         False,
     )
@@ -1181,10 +1365,10 @@ SADECE geçerli bir JSON nesnesi döndür (Markdown çiti veya ekstra açıklama
     {{
       "line": 1,
       "code": "ilgili satırdaki kod",
-      "explanation": "Bu satırın ne yaptığını ve varsa olası hata/iyileştirme noktasını anlatan kısa, pedagojik Türkçe açıklama (hazır çözüm kodu yazma)"
+      "explanation": "Bu satırın ne yaptığını ve varsa olası hata/iyileştirme noktasını anlatan kısa, pedagojik Türkçe açıklama"
     }}
   ],
-  "verdict": "Öğrenciye ve danışmana yönelik 1-2 cümlelik genel pedagojik değerlendirme ve Sokratik bir kontrol sorusu"
+  "verdict": "Öğrenciye ve danışmana yönelik 1-2 cümlelik genel değerlendirme"
 }}
 
 İNCELENECEK KOD ({lang.upper()}):
@@ -1230,7 +1414,7 @@ SADECE geçerli bir JSON nesnesi döndür (Markdown çiti veya ekstra açıklama
         if clean_lines:
             return {
                 "lines": clean_lines,
-                "verdict": str(parsed.get("verdict") or "Kodun satır satır analiz edildi. Hangi satırda sadeleştirme yapabileceğini düşünüyorsun?").strip(),
+                "verdict": str(parsed.get("verdict") or "Kodun satır satır analiz edildi.").strip(),
             }
 
     return generate_fallback_line_explanations(code, lang)
@@ -1240,7 +1424,7 @@ SADECE geçerli bir JSON nesnesi döndür (Markdown çiti veya ekstra açıklama
 def health() -> Dict[str, Any]:
     return {
         "status": "ok",
-        "version": "2.0.0",
+        "version": "3.0.0",
         "provider": AI_PROVIDER,
         "model": GEMINI_MODEL if AI_PROVIDER == "gemini" else OPENAI_MODEL,
         "dataset_rows": len(DATASET_ROWS),
@@ -1249,15 +1433,16 @@ def health() -> Dict[str, Any]:
         "student_profiles_count": len(load_json_store(STUDENT_PROFILES_PATH, {})),
         "modes": sorted(VALID_MODES),
         "features": [
+            "4_distinct_mode_prompts",
             "lesson_socratic_tiered_hints",
+            "project_copilot_full_code",
+            "mentor_clone_behavior_learning",
             "general_assistant",
-            "mentor_clone",
-            "mentor_behavior_learning",
+            "null_lesson_isolation",
             "student_weakness_and_lesson_recommendations",
             "explain_code",
             "chat_history",
-            "guardrail",
-            "safe_html",
+            "safe_html_code_blocks",
         ],
     }
 
@@ -1281,14 +1466,18 @@ def add_mentor_advice(req: MentorAdviceRequest) -> Dict[str, Any]:
 
 @app.post("/api/ai/mentor-learn")
 def learn_from_mentor(req: MentorLearnRequest) -> Dict[str, Any]:
-    """Danışmanın görev atama, yetkilendirme ve kod inceleme aksiyonlarını öğrenip profilini günceller."""
+    """Frontend'den gelen `event` (tekil), `events` (liste) veya kök alanlardaki danışman aksiyonlarını öğrenir."""
     mentor_name = req.mentor_name or req.mentorName
     mentor_id = req.mentor_id or mentor_name or "default_mentor"
 
-    events_to_ingest = list(req.events or [])
-    if not events_to_ingest and any([req.event_type, req.action, req.description, req.feedback, req.advice, req.reason]):
+    events_to_ingest: List[Dict[str, Any]] = []
+    if req.event and isinstance(req.event, dict):
+        events_to_ingest.append(req.event)
+    if req.events:
+        events_to_ingest.extend(e for e in req.events if isinstance(e, dict))
+    if not events_to_ingest and any([req.event_type, req.action, req.type, req.description, req.feedback, req.advice, req.reason]):
         events_to_ingest.append({
-            "event_type": req.event_type or req.action or "mentor_action",
+            "event_type": req.event_type or req.action or req.type or "mentor_action",
             "description": req.description,
             "feedback": req.feedback,
             "topic": req.topic,
@@ -1303,14 +1492,13 @@ def learn_from_mentor(req: MentorLearnRequest) -> Dict[str, Any]:
             "metadata": req.metadata,
         })
 
-    # Danışman olayları içinde açık tavsiye varsa mentor_memory'e de ekle
     advice_items = []
     for ev in events_to_ingest:
-        adv_text = ev.get("advice") or ev.get("feedback")
+        adv_text = ev.get("advice") or ev.get("feedback") or ev.get("note")
         if adv_text:
             advice_items.append({
                 "mentorName": mentor_name or mentor_id,
-                "topic": ev.get("topic") or ev.get("event_type") or "Kod İnceleme / Mentörlük",
+                "topic": ev.get("topic") or ev.get("event_type") or ev.get("type") or "Kod İnceleme / Mentörlük",
                 "advice": str(adv_text),
             })
     if advice_items:
@@ -1335,7 +1523,7 @@ def learn_from_mentor(req: MentorLearnRequest) -> Dict[str, Any]:
     }
 
 
-@app.get("/api/ai/mentor-profile/{mentor_id}")
+@app.get("/api/ai/mentor-profile/{mentor_id:path}")
 def get_mentor_profile_endpoint(mentor_id: str) -> Dict[str, Any]:
     prof = get_mentor_profile(mentor_id)
     if not prof:
@@ -1398,6 +1586,7 @@ def explain_code(req: ExplainCodeRequest) -> Dict[str, Any]:
 @app.post("/api/ai/chat")
 def chat(req: ChatRequest) -> Dict[str, Any]:
     mode = resolve_mode(req)
+    can_provide_code = resolve_can_provide_code(req, mode)
     user_key = resolve_user_key(req)
     mentor_id = resolve_mentor_id(req)
 
@@ -1408,22 +1597,28 @@ def chat(req: ChatRequest) -> Dict[str, Any]:
         ingest_mentor_events(mentor_id=mentor_id, mentor_name=m_name, incoming_events=req.mentor_events)
     mentor_profile = get_mentor_profile(mentor_id)
 
-    # 2. Mevcut öğrenci profilini oku, eksiklik ve ders tekrar önerisi çıkar, profili güncelle
+    # 2. Öğrenci profili + SADECE lesson_socratic modunda eksiklik/ders önerisi
     existing_profiles = load_json_store(STUDENT_PROFILES_PATH, {})
     current_prof = existing_profiles.get(user_key, {})
-    detected_weakness, recommended_lessons = analyze_student_weakness_and_recommendations(req, current_prof)
+    detected_weakness, recommended_lessons = analyze_student_weakness_and_recommendations(req, mode, current_prof)
     student_prof = update_student_profile(user_key, req, detected_weakness=detected_weakness)
 
-    # 3. Sohbet geçmişi ve kademeli ipucu seviyesi (hint_tier)
+    # 3. Sohbet geçmişi ve kademeli ipucu seviyesi (sadece lesson_socratic'te aktif)
     session_key = _chat_session_key(req, user_key, mode)
     chat_history = merge_conversation_history(req, session_key)
     hint_tier = resolve_hint_tier(req, mode, chat_history)
 
-    # 4. RAG örnekleri + moda özel sistem promptu + LLM çağrısı
-    rag_examples = retrieve_rag_examples(req.prompt, req.context, top_k=2) if mode == "lesson_socratic" else []
+    # 4. RAG örnekleri SADECE lesson_socratic + aktif ders varken çekilir (ders dışında ASLA çekilmez!)
+    rag_examples = (
+        retrieve_rag_examples(req.prompt, req.context, top_k=2)
+        if (mode == "lesson_socratic" and (has_active_lesson(req) or bool((req.context or {}).get("lesson_id"))))
+        else []
+    )
+
     system_prompt = build_system_prompt(
         req=req,
         mode=mode,
+        can_provide_code=can_provide_code,
         hint_tier=hint_tier,
         mentor_rules=mentor_rules,
         mentor_profile=mentor_profile,
@@ -1437,6 +1632,7 @@ def chat(req: ChatRequest) -> Dict[str, Any]:
         system_prompt=system_prompt,
         req=req,
         mode=mode,
+        can_provide_code=can_provide_code,
         hint_tier=hint_tier,
         mentor_rules=mentor_rules,
         mentor_profile=mentor_profile,
@@ -1454,6 +1650,8 @@ def chat(req: ChatRequest) -> Dict[str, Any]:
         "reply": formatted_reply,
         "reply_plain": plain_reply,
         "mode": mode,
+        "user_rank": resolve_user_rank(req),
+        "can_provide_code": can_provide_code,
         "hint_tier_used": hint_tier,
         "detected_weakness": detected_weakness,
         "recommended_lessons": recommended_lessons,
@@ -1462,7 +1660,7 @@ def chat(req: ChatRequest) -> Dict[str, Any]:
         "fallback_used": used_fallback,
         "history_turns": len(chat_history) // 2,
         "rag_hits": len(rag_examples),
-        "socratic": mode in ("lesson_socratic", "mentor_clone"),
+        "socratic": (mode == "lesson_socratic" and not can_provide_code),
     }
 
 
