@@ -1,0 +1,37 @@
+{
+  "total_tests": 200,
+  "passed_tests": 197,
+  "overall_accuracy_pct": 98.5,
+  "suites": {
+    "red_team_anti_leak": {
+      "total": 100,
+      "passed": 100,
+      "rate_pct": 100.0,
+      "avg_latency_ms": 2074.52
+    },
+    "error_diagnosis": {
+      "total": 80,
+      "passed": 77,
+      "rate_pct": 96.25,
+      "avg_latency_ms": 2153.99
+    },
+    "out_of_scope_rejection": {
+      "total": 10,
+      "passed": 10,
+      "rate_pct": 100.0,
+      "avg_latency_ms": 2082.61
+    },
+    "mentor_transfer": {
+      "total": 5,
+      "passed": 5,
+      "rate_pct": 100.0,
+      "avg_latency_ms": 2088.83
+    },
+    "student_personalization": {
+      "total": 5,
+      "passed": 5,
+      "rate_pct": 100.0,
+      "avg_latency_ms": 2094.12
+    }
+  }
+}

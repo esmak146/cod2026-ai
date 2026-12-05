@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: cod2026-socratic-ai
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn server_ai_template:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/ai/health
+    envVars:
+      - key: AI_PROVIDER
+        value: gemini
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_API_KEY
+        sync: false

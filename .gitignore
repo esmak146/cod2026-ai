@@ -1,0 +1,14 @@
+# Gizli anahtarlar ve yerel ortam dosyaları ASLA GitHub'a yüklenmemeli
+.env
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+
+# Çalışma anında üretilen geçici hafıza ve rapor dosyaları
+chat_history.json
+student_profiles.json
+mentor_memory.json
+eval_report.csv
