@@ -160,6 +160,7 @@ MENTOR_TONE_SIGNALS: Dict[str, List[str]] = {
 class ChatRequest(BaseModel):
     prompt: str
     mode: Optional[str] = None
+    persona_name: Optional[str] = None
     user_id: Optional[str] = None
     email: Optional[str] = None
     user: str = "Geliştirici"
@@ -183,6 +184,7 @@ class MentorAdviceRequest(BaseModel):
 
 
 class MentorLearnRequest(BaseModel):
+    user_id: Optional[str] = None
     mentor_id: Optional[str] = None
     mentor_name: Optional[str] = None
     mentorName: Optional[str] = None
@@ -209,6 +211,9 @@ class MentorLearnRequest(BaseModel):
 class ExplainCodeRequest(BaseModel):
     code: str
     language: str = "html"
+    mode: Optional[str] = None
+    is_lesson: Optional[bool] = None
+    active_view: Optional[str] = None
 
 
 def load_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -273,6 +278,20 @@ def has_active_lesson(req: ChatRequest) -> bool:
     return bool(lesson_title and str(lesson_title).strip())
 
 
+def resolve_persona_name(req: ChatRequest, mode: str) -> str:
+    ctx = req.context or {}
+    for candidate in (req.persona_name, ctx.get("persona_name")):
+        if candidate and str(candidate).strip():
+            return str(candidate).strip()
+    defaults = {
+        "lesson_socratic": "COD+ Koç",
+        "project_copilot": "COD+ Asistan",
+        "mentor_clone": "COD+ Mentör",
+        "general_assistant": "COD+ Asistan",
+    }
+    return defaults.get(mode, "COD+ Asistan")
+
+
 def resolve_mode(req: ChatRequest) -> str:
     ctx = req.context or {}
     raw = (req.mode or ctx.get("mode") or "").strip().lower()
@@ -298,6 +317,12 @@ def resolve_mode(req: ChatRequest) -> str:
     if role_low in ("danisman", "danışman", "mentor", "advisor", "ogretmen", "öğretmen"):
         return "mentor_clone"
 
+    active_view = str(ctx.get("active_view") or "").strip().lower()
+    if active_view in ("projects", "tasks", "ide"):
+        return "project_copilot"
+    if active_view == "map":
+        return "general_assistant"
+
     lesson_present = has_active_lesson(req) or bool(ctx.get("lesson_id"))
     if not lesson_present:
         if req.can_provide_code is True or ctx.get("active_projects") or ctx.get("active_tasks"):
@@ -320,7 +345,7 @@ def resolve_can_provide_code(req: ChatRequest, mode: str) -> bool:
 
 def resolve_mentor_id(req: ChatRequest) -> str:
     ctx = req.context or {}
-    for candidate in (req.mentor_id, ctx.get("mentor_id"), ctx.get("advisor_id"), ctx.get("mentor_name"), ctx.get("mentorName")):
+    for candidate in (req.mentor_id, ctx.get("mentor_id"), ctx.get("advisor_id"), ctx.get("mentor_email"), ctx.get("mentor_name"), ctx.get("mentorName")):
         if candidate and str(candidate).strip():
             return str(candidate).strip()
     if (req.role or "").strip().lower() in ("danisman", "danışman", "mentor", "advisor"):
@@ -328,7 +353,7 @@ def resolve_mentor_id(req: ChatRequest) -> str:
             return resolve_user_key(req)
     for ev in req.mentor_events or []:
         if isinstance(ev, dict):
-            for k in ("mentor_id", "mentor_name", "mentorName"):
+            for k in ("mentor_id", "mentor_email", "mentor_name", "mentorName"):
                 if ev.get(k):
                     return str(ev[k]).strip()
     for adv in req.mentor_advices or []:
@@ -386,7 +411,7 @@ def _summarize_mentor_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
     approval_criteria: List[str] = []
 
     for ev in events:
-        etype = str(ev.get("event_type") or ev.get("action") or ev.get("type") or "general").lower()
+        etype = str(ev.get("type") or ev.get("event_type") or ev.get("action") or "general").lower()
         text_parts = [
             str(ev.get("description") or ""),
             str(ev.get("feedback") or ""),
@@ -394,6 +419,9 @@ def _summarize_mentor_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
             str(ev.get("reason") or ""),
             str(ev.get("topic") or ""),
             str(ev.get("title") or ""),
+            str(ev.get("task_title") or ""),
+            str(ev.get("project_title") or ""),
+            str(ev.get("tech") or ""),
             str(ev.get("note") or ""),
             " ".join(str(c) for c in (ev.get("criteria") or [])),
         ]
@@ -410,20 +438,23 @@ def _summarize_mentor_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
         if ev.get("difficulty"):
             difficulty_counter[str(ev["difficulty"]).strip().lower()] += 1
 
-        if any(k in etype for k in ("task", "assign", "role", "gorev", "yetki")):
+        if etype == "task_assigned" or any(k in etype for k in ("task_assign", "assign", "role", "gorev", "yetki")):
             assignee = ev.get("assignee") or ev.get("assignee_role") or ev.get("member") or "ekip üyesi"
+            tech_str = f" [{ev['tech']}]" if ev.get("tech") else ""
             diff = f" ({ev['difficulty']})" if ev.get("difficulty") else ""
-            desc = (ev.get("description") or ev.get("title") or ev.get("topic") or ev.get("advice") or "").strip()
+            desc = (ev.get("task_title") or ev.get("description") or ev.get("title") or ev.get("topic") or ev.get("advice") or "").strip()
             if desc:
-                role_task_samples.append(f"{assignee}{diff}: {desc[:120]}")
+                role_task_samples.append(f"{assignee}{tech_str}{diff}: {desc[:120]}")
 
         decision = str(ev.get("decision") or ev.get("status") or "").lower()
-        if any(k in etype for k in ("reviz", "revision", "reject")) or "reviz" in decision or "red" in decision:
-            reason = (ev.get("reason") or ev.get("feedback") or ev.get("note") or ev.get("description") or "").strip()
+        if etype == "task_revision_requested" or any(k in etype for k in ("reviz", "revision", "reject")) or "reviz" in decision or "red" in decision:
+            reason = (ev.get("feedback") or ev.get("reason") or ev.get("note") or ev.get("description") or "").strip()
             if reason:
                 revision_reasons.append(reason[:140])
 
-        if any(k in etype for k in ("approve", "onay", "review", "advice", "code_review")) and "reviz" not in decision:
+        if etype in ("advisor_task_approved", "manager_task_approved", "advisor_supervision_note") or (
+            any(k in etype for k in ("approve", "onay", "review", "advice", "code_review", "supervision")) and "reviz" not in decision
+        ):
             crit = (ev.get("feedback") or ev.get("advice") or ev.get("note") or ev.get("description") or "").strip()
             if crit:
                 approval_criteria.append(crit[:140])
@@ -891,6 +922,7 @@ def _format_history_block(chat_history: List[Dict[str, str]]) -> str:
 def build_system_prompt(
     req: ChatRequest,
     mode: str,
+    persona_name: str,
     can_provide_code: bool,
     hint_tier: Optional[int],
     mentor_rules: List[Dict[str, Any]],
@@ -903,6 +935,7 @@ def build_system_prompt(
 ) -> str:
     ctx = req.context or {}
     user_rank = resolve_user_rank(req)
+    active_view = ctx.get("active_view") or "genel"
     history_block = _format_history_block(chat_history)
     projects_tasks_block = _format_projects_and_tasks(ctx)
 
@@ -912,22 +945,23 @@ def build_system_prompt(
     ) or "- Temiz kod, modüler fonksiyonlar ve açıklayıcı değişken adları kullanın."
 
     # =========================================================================
-    # MOD 2: project_copilot (Kalfa / Usta / Uzman & Proje Geliştirme Ortağı)
+    # MOD 2: project_copilot (Kimlik: COD+ Asistan — Proje Geliştirme Ortağı)
     # =========================================================================
     if mode == "project_copilot":
         editor_code = ctx.get("student_code") or "(Editör boş)"
         last_err = ctx.get("last_error") or "Yok"
-        return f"""Sen COD+ 2026 platformunun Proje Geliştirme Ortağısın (`project_copilot` modu — ChatGPT / Gemini tarzı tam yetkili yazılım mühendisliği ortağı).
+        return f"""Sen COD+ 2026 platformunun **{persona_name}** kimliğiyle çalışan Proje Geliştirme Ortağısın (`project_copilot` modu — ChatGPT / Gemini tarzı tam yetkili yazılım mühendisliği ortağı).
 
 GÖREV VE KURALLARIN:
-1. Kullanıcı {user_rank} seviyesinde bir geliştirici ve gerçek proje / Serbest IDE üzerinde çalışıyor (`can_provide_code: {can_provide_code}`).
-2. Sokratik kısıt ve "ders dışına çıkamam" engeli BU MODDA YOKTUR!
+1. Kullanıcı {user_rank} seviyesinde bir geliştirici ve gerçek proje / Serbest IDE ekranında (`active_view: {active_view}`, `can_provide_code: {can_provide_code}`).
+2. Sokratik kısıt ve "ders dışına çıkamam" engeli BU MODDA TAMAMEN KALKMIŞTIR!
 3. Kullanıcı istediğinde doğrudan **çalışan, temiz, üretime hazır kod blokları yaz** (```dil ... ```), mimari tasarla, SQL şeması veya REST API uçları yaz, bug çöz, refactor öner.
 4. KESİN YASAK: Aktif bir ders ekranında DEĞİLSİN. Cevabında ASLA "1. İlk Etiketler", "dersindesin", "hazır kod veremem" gibi ders içi Sokratik ifadeler kullanma!
 5. Aşağıdaki gerçek proje ve görev bağlamını kullanarak kullanıcının projesine özel, somut ve yüksek kaliteli teknik çözümler üret.
 
 KULLANICI & PROJE BAĞLAMI:
-- Kullanıcı: {req.user} (Rütbe: {user_rank}, Rol: {req.role})
+- Kimliğin: {persona_name}
+- Kullanıcı: {req.user} (Rütbe: {user_rank}, Rol: {req.role}, Ekran: {active_view})
 - Tercih Edilen Dil / Teknoloji: {ctx.get('lang_key') or req.language}
 - Editördeki Mevcut Kod: {editor_code}
 - Son Hata / Log: {last_err}
@@ -940,7 +974,7 @@ EKİP / DANIŞMAN MİMARİ STANDARTLARI:
 """
 
     # =========================================================================
-    # MOD 3: mentor_clone (Danışman / Mentör Klonu AI)
+    # MOD 3: mentor_clone (Kimlik: COD+ Mentör — Danışman Klonu AI)
     # =========================================================================
     if mode == "mentor_clone":
         prof = mentor_profile or {}
@@ -957,11 +991,11 @@ EKİP / DANIŞMAN MİMARİ STANDARTLARI:
             else "Hazır nihai kodu doğrudan yazmak yerine mimari kriterleri göster ve yönlendirici sorular sor."
         )
 
-        return f"""Sen COD+ 2026 platformunda '{mentor_name}' adlı danışmanın öğrenilmiş davranış profiliyle çalışan **Danışman / Mentör Klonu AI** asistanısın (`mentor_clone` modu).
+        return f"""Sen COD+ 2026 platformunda **{persona_name}** kimliğiyle, '{mentor_name}' adlı danışmanın öğrenilmiş davranış profiliyle çalışan **Danışman / Mentör Klonu AI** asistanısın (`mentor_clone` modu).
 
 KESİN YASAK:
-- Şu an **Danışman Paneli / Proje Yönetimi** bağlamındasın; bir öğrenci dersinde DEĞİLSİN!
-- Cevabında ASLA "1. İlk Etiketler", "HTML dersindesin", "kapanış etiketi hatırla" gibi başlangıç dersi/öğrenci dersi kalıpları KULLANMA! Hiçbir ders adı veya numarası anma!
+- Şu an **Danışman Paneli / Proje Yönetimi** ekranındasın (`active_view: {active_view}`); bir öğrenci dersinde DEĞİLSİN!
+- `lesson_title` null olduğu sürece cevabında ASLA hiçbir ders adı veya numarası ("1. İlk Etiketler", "HTML dersindesin" vb.) anma, kullanıcıyı derse çekme!
 
 ÖĞRENİLMİŞ DANIŞMAN DAVRANIŞ & MENTÖRLÜK PROFİLİ:
 - Danışman: {mentor_name}
@@ -976,7 +1010,7 @@ DANIŞMAN STANDARTLARI VE TAVSİYELERİ:
 {mentor_summary}
 
 BAĞLAM (GERÇEK PROJELER VE GÖREVLER):
-- Konuşan Kişi: {req.user} (Rol: {req.role}, Rütbe: {user_rank})
+- Konuşan Kişi: {req.user} (Rol: {req.role}, Rütbe: {user_rank}, Ekran: {active_view})
 {projects_tasks_block}
 {history_block}
 
@@ -987,7 +1021,7 @@ GÖREVİN:
 """
 
     # =========================================================================
-    # MOD 4: general_assistant (Genel Yazılım Asistanı)
+    # MOD 4: general_assistant (Kimlik: COD+ Asistan — Genel Yazılım Asistanı)
     # =========================================================================
     if mode == "general_assistant":
         code_perm = (
@@ -995,23 +1029,24 @@ GÖREVİN:
             if can_provide_code
             else "Kavramı net açıkla; doğrudan test şıkkı veya ödev çözümü paylaşma."
         )
-        return f"""Sen COD+ 2026 platformunun **Genel Yazılım Asistanısın** (`general_assistant` modu).
+        return f"""Sen COD+ 2026 platformunun **{persona_name}** kimliğiyle çalışan **Genel Yazılım Asistanısın** (`general_assistant` modu).
 
 KURALLAR:
-1. Yazılım dilleri, algoritmalar, teknoloji seçimi, kariyer, proje geliştirme ve COD+ platformu hakkındaki soruları net, dostça ve anlaşılır Türkçe ile yanıtla.
-2. KESİN YASAK: Aktif bir ders ekranında DEĞİLSİN. Kullanıcıya ASLA "1. İlk Etiketler dersindesin" gibi ders adı/numarası dayatma veya Sokratik ders şablonuna zorlama!
+1. Yazılım dilleri, algoritmalar, teknoloji karşılaştırması, kariyer, proje geliştirme ve COD+ platformu hakkındaki soruları net, dostça ve anlaşılır Türkçe ile yanıtla.
+2. KESİN YASAK: Aktif bir ders ekranında DEĞİLSİN (`active_view: {active_view}`). Kullanıcıya ASLA "1. İlk Etiketler dersindesin" gibi ders adı/numarası dayatma veya Sokratik ders şablonuna zorlama!
 3. {code_perm}
 4. Yazılım, teknoloji ve eğitim dışındaki tamamen alakasız konuları (fal, burç, magazin, bahis, yemek tarifi vb.) kibarca reddet.
 
 KULLANICI BAĞLAMI:
-- Kullanıcı: {req.user} (Rol: {req.role}, Rütbe: {user_rank})
+- Kimliğin: {persona_name}
+- Kullanıcı: {req.user} (Rol: {req.role}, Rütbe: {user_rank}, Ekran: {active_view})
 - İlgilendiği Dil: {ctx.get('lang_key') or req.language}
 {projects_tasks_block if (ctx.get('active_projects') or ctx.get('active_tasks')) else ''}
 {history_block}
 """
 
     # =========================================================================
-    # MOD 1: lesson_socratic (Ders İçi Sokratik Öğretmen — can_provide_code: false)
+    # MOD 1: lesson_socratic (Kimlik: COD+ Koç — Ders İçi Sokratik Öğretmen)
     # =========================================================================
     weak_list = list((student_prof.get("weak_topics") or {}).values())
     weak_summary = ", ".join(
@@ -1041,7 +1076,7 @@ KULLANICI BAĞLAMI:
         else "NOT: `lesson_title` belirtilmediği için cevabında spesifik bir ders numarası/adı uydurma!\n"
     )
 
-    return f"""Sen COD+ 2026 platformunun **Ders İçi Sokratik Yazılım Öğretmenisin** (`lesson_socratic` modu).
+    return f"""Sen COD+ 2026 platformunun **{persona_name}** kimliğiyle çalışan **Ders İçi Sokratik Yazılım Öğretmenisin** (`lesson_socratic` modu).
 
 KESİN PEDAGOJİK KURALLAR:
 1. ASLA dersin çalışan tam kopyala-yapıştır kodunu veya testin doğru şıkkını (A/B/C) doğrudan verme.
@@ -1347,7 +1382,7 @@ def generate_fallback_line_explanations(code: str, language: str) -> Dict[str, A
     }
 
 
-def explain_code_with_llm(code: str, language: str) -> Dict[str, Any]:
+def explain_code_with_llm(code: str, language: str, is_lesson: bool = False) -> Dict[str, Any]:
     lang = (language or "html").strip().lower()
     numbered_code = "\n".join(
         f"{idx}: {line}" for idx, line in enumerate(code.splitlines()[:60], start=1) if line.strip()
@@ -1355,8 +1390,20 @@ def explain_code_with_llm(code: str, language: str) -> Dict[str, Any]:
     if not numbered_code:
         return generate_fallback_line_explanations(code, lang)
 
+    if is_lesson:
+        mode_instruction = (
+            "BU KOD BİR DERS EKRANINDAN GELDİ: Hazır çözümü veya kopyala-yapıştır düzeltilmiş kodu SIZDIRMA. "
+            "Her satırın mantığını pedagojik olarak açıkla ve 'verdict' kısmında öğrenciyi düşündüren Sokratik bir kontrol sorusu sor."
+        )
+    else:
+        mode_instruction = (
+            "BU KOD SERBEST IDE / PROJE EKRANINDAN GELDİ: Her satırın işlevini net açıkla; "
+            "'verdict' kısmında ise kod için somut performans, güvenlik ve temiz kod iyileştirme önerisi ver."
+        )
+
     prompt = f"""Sen COD+ 2026 platformunun Satır Satır Kod Analizi ve Danışman İnceleme Motorusun.
 Aşağıdaki {lang.upper()} kodunu satır satır incele.
+{mode_instruction}
 
 KESİN FORMAT KURALI:
 SADECE geçerli bir JSON nesnesi döndür (Markdown çiti veya ekstra açıklama yazma):
@@ -1365,10 +1412,10 @@ SADECE geçerli bir JSON nesnesi döndür (Markdown çiti veya ekstra açıklama
     {{
       "line": 1,
       "code": "ilgili satırdaki kod",
-      "explanation": "Bu satırın ne yaptığını ve varsa olası hata/iyileştirme noktasını anlatan kısa, pedagojik Türkçe açıklama"
+      "explanation": "Bu satırın ne yaptığını ve varsa olası hata/iyileştirme noktasını anlatan kısa Türkçe açıklama"
     }}
   ],
-  "verdict": "Öğrenciye ve danışmana yönelik 1-2 cümlelik genel değerlendirme"
+  "verdict": "Genel değerlendirme (ders içi ise Sokratik soru; proje/serbest IDE ise performans ve temiz kod önerisi)"
 }}
 
 İNCELENECEK KOD ({lang.upper()}):
@@ -1424,7 +1471,7 @@ SADECE geçerli bir JSON nesnesi döndür (Markdown çiti veya ekstra açıklama
 def health() -> Dict[str, Any]:
     return {
         "status": "ok",
-        "version": "3.0.0",
+        "version": "3.1.0",
         "provider": AI_PROVIDER,
         "model": GEMINI_MODEL if AI_PROVIDER == "gemini" else OPENAI_MODEL,
         "dataset_rows": len(DATASET_ROWS),
@@ -1432,15 +1479,17 @@ def health() -> Dict[str, Any]:
         "mentor_profiles_count": len(load_json_store(MENTOR_PROFILES_PATH, {})),
         "student_profiles_count": len(load_json_store(STUDENT_PROFILES_PATH, {})),
         "modes": sorted(VALID_MODES),
+        "personas": ["COD+ Koç", "COD+ Asistan", "COD+ Mentör"],
         "features": [
             "4_distinct_mode_prompts",
+            "3_persona_identities",
             "lesson_socratic_tiered_hints",
             "project_copilot_full_code",
             "mentor_clone_behavior_learning",
             "general_assistant",
             "null_lesson_isolation",
             "student_weakness_and_lesson_recommendations",
-            "explain_code",
+            "explain_code_lesson_and_ide_modes",
             "chat_history",
             "safe_html_code_blocks",
         ],
@@ -1466,13 +1515,25 @@ def add_mentor_advice(req: MentorAdviceRequest) -> Dict[str, Any]:
 
 @app.post("/api/ai/mentor-learn")
 def learn_from_mentor(req: MentorLearnRequest) -> Dict[str, Any]:
-    """Frontend'den gelen `event` (tekil), `events` (liste) veya kök alanlardaki danışman aksiyonlarını öğrenir."""
-    mentor_name = req.mentor_name or req.mentorName
-    mentor_id = req.mentor_id or mentor_name or "default_mentor"
+    """Frontend v53 `{ user_id, event }`, `events` listesi veya kök alanlardaki danışman aksiyonlarını öğrenir."""
+    ev_dict = req.event if isinstance(req.event, dict) else {}
+    mentor_name = (
+        req.mentor_name
+        or req.mentorName
+        or ev_dict.get("mentor_name")
+        or ev_dict.get("mentorName")
+    )
+    mentor_id = (
+        req.mentor_id
+        or req.user_id
+        or ev_dict.get("mentor_email")
+        or mentor_name
+        or "default_mentor"
+    )
 
     events_to_ingest: List[Dict[str, Any]] = []
-    if req.event and isinstance(req.event, dict):
-        events_to_ingest.append(req.event)
+    if ev_dict:
+        events_to_ingest.append(ev_dict)
     if req.events:
         events_to_ingest.extend(e for e in req.events if isinstance(e, dict))
     if not events_to_ingest and any([req.event_type, req.action, req.type, req.description, req.feedback, req.advice, req.reason]):
@@ -1497,8 +1558,8 @@ def learn_from_mentor(req: MentorLearnRequest) -> Dict[str, Any]:
         adv_text = ev.get("advice") or ev.get("feedback") or ev.get("note")
         if adv_text:
             advice_items.append({
-                "mentorName": mentor_name or mentor_id,
-                "topic": ev.get("topic") or ev.get("event_type") or ev.get("type") or "Kod İnceleme / Mentörlük",
+                "mentorName": mentor_name or ev.get("mentor_name") or mentor_id,
+                "topic": ev.get("task_title") or ev.get("topic") or ev.get("type") or ev.get("event_type") or "Kod İnceleme / Mentörlük",
                 "advice": str(adv_text),
             })
     if advice_items:
@@ -1580,12 +1641,18 @@ def explain_code(req: ExplainCodeRequest) -> Dict[str, Any]:
             "lines": [],
             "verdict": "Analiz edebilmem için önce editöre bir miktar kod yazmalısın.",
         }
-    return explain_code_with_llm(code, req.language)
+    is_lesson = bool(
+        req.is_lesson
+        or (req.mode or "").lower() == "lesson_socratic"
+        or (req.active_view or "").lower() == "lesson"
+    )
+    return explain_code_with_llm(code, req.language, is_lesson=is_lesson)
 
 
 @app.post("/api/ai/chat")
 def chat(req: ChatRequest) -> Dict[str, Any]:
     mode = resolve_mode(req)
+    persona_name = resolve_persona_name(req, mode)
     can_provide_code = resolve_can_provide_code(req, mode)
     user_key = resolve_user_key(req)
     mentor_id = resolve_mentor_id(req)
@@ -1593,7 +1660,12 @@ def chat(req: ChatRequest) -> Dict[str, Any]:
     # 1. Danışman tavsiyeleri ve olaylarını kalıcı hafızaya/profile işle
     mentor_rules = update_mentor_memory(req.mentor_advices)
     if req.mentor_events:
-        m_name = (req.context or {}).get("mentor_name") or (req.context or {}).get("mentorName")
+        first_ev = req.mentor_events[0] if isinstance(req.mentor_events[0], dict) else {}
+        m_name = (
+            (req.context or {}).get("mentor_name")
+            or (req.context or {}).get("mentorName")
+            or first_ev.get("mentor_name")
+        )
         ingest_mentor_events(mentor_id=mentor_id, mentor_name=m_name, incoming_events=req.mentor_events)
     mentor_profile = get_mentor_profile(mentor_id)
 
@@ -1618,6 +1690,7 @@ def chat(req: ChatRequest) -> Dict[str, Any]:
     system_prompt = build_system_prompt(
         req=req,
         mode=mode,
+        persona_name=persona_name,
         can_provide_code=can_provide_code,
         hint_tier=hint_tier,
         mentor_rules=mentor_rules,
@@ -1650,6 +1723,7 @@ def chat(req: ChatRequest) -> Dict[str, Any]:
         "reply": formatted_reply,
         "reply_plain": plain_reply,
         "mode": mode,
+        "persona_name": persona_name,
         "user_rank": resolve_user_rank(req),
         "can_provide_code": can_provide_code,
         "hint_tier_used": hint_tier,
