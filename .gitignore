@@ -11,4 +11,5 @@ __pycache__/
 chat_history.json
 student_profiles.json
 mentor_memory.json
+mentor_profiles.json
 eval_report.csv
