@@ -212,7 +212,11 @@ class ExplainCodeRequest(BaseModel):
     code: str
     language: str = "html"
     mode: Optional[str] = None
+    persona_name: Optional[str] = None
     is_lesson: Optional[bool] = None
+    can_provide_code: Optional[bool] = None
+    lesson_id: Optional[int] = None
+    lesson_title: Optional[str] = None
     active_view: Optional[str] = None
 
 
@@ -246,11 +250,11 @@ def save_json_store(path: Path, data: Any) -> None:
 
 DATASET_ROWS = load_jsonl(DATASET_PATH)
 
-app = FastAPI(title="COD+ 2026 4-Modlu Yapay Zeka API", version="3.0.0")
+app = FastAPI(title="COD+ 2026 4-Modlu Yapay Zeka API", version="3.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -1339,86 +1343,264 @@ def _extract_json_object(raw: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def generate_fallback_line_explanations(code: str, language: str) -> Dict[str, Any]:
-    lang = (language or "html").lower()
+def _parse_active_code_lines(code: str, language: str) -> List[Dict[str, Any]]:
+    """Boş satırları atlar, gerçek 1-indexed satır numaralarını korur ve yorum satırlarını deterministik tespit eder."""
+    lang = (language or "html").strip().lower()
     raw_lines = code.splitlines()
-    lines_out: List[Dict[str, Any]] = []
+    active: List[Dict[str, Any]] = []
+    in_html_comment = False
+    in_block_comment = False
 
-    for idx, line_text in enumerate(raw_lines, start=1):
-        stripped = line_text.strip()
+    for idx, raw in enumerate(raw_lines, start=1):
+        stripped = raw.strip()
         if not stripped:
             continue
-        low = stripped.lower()
-        if stripped.startswith("//") or stripped.startswith("#") or stripped.startswith("<!--"):
-            explanation = "Açıklama (yorum) satırı; kodun okunabilirliğini artırır ve çalışma anında çalıştırılmaz."
-        elif "<" in stripped and ">" in stripped and lang in ("html", "xml"):
-            explanation = "HTML işaretleme etiketi; sayfanın yapısal iskeletini veya içeriğini tanımlar."
-        elif re.match(r"^(def|function|const|let|var)\b", low):
-            explanation = "Fonksiyon veya değişken tanımlaması yapar; programın veri ve işlem mantığını kurar."
-        elif re.match(r"^(if|elif|else|for|while|switch)\b", low):
-            explanation = "Koşul veya döngü akış kontrol yapısı; kodun hangi durumda/kaç kez çalışacağını belirler."
-        elif any(k in low for k in ("print(", "console.log", "return", "document.")):
-            explanation = "Çıktı üretme, değer döndürme veya sayfa (DOM) üzerinde işlem gerçekleştirme satırı."
-        elif ":" in stripped and lang == "css":
-            explanation = "CSS stil kuralı; seçilen elemanın görsel özelliğini ve değerini ayarlar."
-        else:
-            explanation = f"{lang.upper()} dilinde uygulama mantığını veya yapısını oluşturan işlem satırı."
 
-        lines_out.append({
+        is_comment = False
+        if in_html_comment:
+            is_comment = True
+            if "-->" in stripped:
+                in_html_comment = False
+        elif in_block_comment:
+            is_comment = True
+            if "*/" in stripped:
+                in_block_comment = False
+        else:
+            if stripped.startswith("<!--"):
+                is_comment = True
+                if "-->" not in stripped:
+                    in_html_comment = True
+            elif stripped.startswith("/*"):
+                is_comment = True
+                if "*/" not in stripped[2:]:
+                    in_block_comment = True
+            elif stripped.startswith("--") and lang in ("sql", "mysql", "postgresql", "sqlite", "tsql"):
+                is_comment = True
+            elif stripped.startswith("--"):
+                # SQL veya görev notu stili yorum
+                is_comment = True
+            elif stripped.startswith("//") and lang in ("javascript", "js", "css", "csharp", "cs", "c#", "cpp", "c++", "java", "ts"):
+                is_comment = True
+            elif stripped.startswith("#") and lang in ("python", "py", "sql", "bash", "sh"):
+                is_comment = True
+
+        active.append({
             "line": idx,
-            "code": stripped[:140],
+            "code": stripped,
+            "is_comment": is_comment,
+        })
+
+    return active[:60]
+
+
+def _classify_fallback_line(stripped: str, lang: str, is_comment: bool) -> Tuple[str, str]:
+    if is_comment:
+        return (
+            "Yorum / Görev Notu",
+            "Bu satır açıklama/görev notudur; tarayıcı veya derleyici tarafından çalıştırılmaz.",
+        )
+    low = stripped.lower()
+    if lang == "sql" or re.match(r"^(select|insert|update|delete|create|alter|drop|from|where|join|group\s+by|order\s+by|values|into)\b", low):
+        return ("SQL Sorgusu", "Veritabanından veri sorgulama, ekleme, güncelleme veya tablo tanımı yapan SQL ifadesi.")
+    if lang in ("html", "xml") or (stripped.startswith("<") and ">" in stripped):
+        return ("HTML Etiketi", "Sayfanın yapısal iskeletini veya içerik elemanını tanımlayan HTML etiketi.")
+    if lang == "css":
+        if ":" in stripped and not stripped.endswith("{"):
+            return ("Stil Kuralı", "Seçilen elemanın görsel özelliğini ve değerini ayarlayan CSS kuralı.")
+        return ("CSS Seçici", "Stil uygulanacak HTML elemanlarını veya blok sınırını belirleyen CSS yapısı.")
+    if re.match(r"^(def|function|async\s+function|public|private|protected|static|void|int\s+main|class|struct)\b", low):
+        return ("Fonksiyon / Sınıf", "Yeniden kullanılabilir fonksiyon, metot veya sınıf yapısını tanımlar.")
+    if re.match(r"^(const|let|var|int|float|double|string|bool|char|auto|std::string)\b", low) or (
+        lang == "python" and re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*\s*=", stripped)
+    ):
+        return ("Değişken", "Bellekte veri saklamak için bir değişken tanımlar veya değer atar.")
+    if re.match(r"^(if|elif|else|for|while|switch|case|try|catch|except|finally)\b", low):
+        return ("Akış Kontrolü", "Programın koşula veya döngüye göre hangi adımları çalıştıracağını belirler.")
+    if re.match(r"^(import|from|using|#include)\b", low):
+        return ("Kütüphane / İçe Aktarma", "Harici bir modül, ad alanı veya kütüphaneyi programa dahil eder.")
+    if any(k in low for k in ("print(", "console.log", "console.write", "cout", "printf(", "return", "document.")):
+        return ("Çıktı / İşlem", "Ekrana çıktı üretir, değer döndürür veya sayfa (DOM) üzerinde işlem yapar.")
+    return (f"{lang.upper()} İfadesi", f"{lang.upper()} dilinde uygulama mantığını gerçekleştiren işlem satırı.")
+
+
+def _detect_static_warnings(active_lines: List[Dict[str, Any]], lang: str, is_lesson: bool) -> List[str]:
+    warnings: List[str] = []
+    exec_lines = [ln for ln in active_lines if not ln["is_comment"]]
+    if not exec_lines:
+        return ["Henüz çalıştırılabilir kod yazılmamış; editörde yalnızca yorum/görev notu bulunuyor."]
+
+    joined_exec = "\n".join(ln["code"] for ln in exec_lines)
+    if lang == "html":
+        void_tags = {"br", "hr", "img", "input", "meta", "link", "area", "base", "col", "embed", "source", "track", "wbr", "!doctype"}
+        opens = [t.lower() for t in re.findall(r"<\s*([a-zA-Z][a-zA-Z0-9]*)\b[^>]*?(?<!/)>", joined_exec) if t.lower() not in void_tags]
+        closes = [t.lower() for t in re.findall(r"</\s*([a-zA-Z][a-zA-Z0-9]*)\s*>", joined_exec)]
+        if len(opens) > len(closes):
+            if is_lesson:
+                warnings.append("Açılan bazı HTML etiketlerinin kapanışı eksik görünüyor; açılış ve kapanış eşleşmelerini kontrol et.")
+            else:
+                missing_count = len(opens) - len(closes)
+                warnings.append(f"{missing_count} adet HTML etiketi kapatılmamış görünüyor; etiket eşleşmelerini tamamla.")
+    elif lang in ("javascript", "css", "csharp", "cpp"):
+        if joined_exec.count("{") != joined_exec.count("}"):
+            warnings.append("Süslü parantez (`{` ve `}`) sayıları eşleşmiyor; blok açılış ve kapanışlarını kontrol et.")
+        if joined_exec.count("(") != joined_exec.count(")"):
+            warnings.append("Normal parantez (`(` ve `)`) sayıları eşleşmiyor; ifadeleri gözden geçir.")
+    elif lang == "python":
+        if joined_exec.count("(") != joined_exec.count(")"):
+            warnings.append("Parantez açılış ve kapanış sayıları eşleşmiyor; fonksiyon çağrılarını kontrol et.")
+    return warnings
+
+
+def _sanitize_lesson_explain_text(text: str, is_lesson: bool, can_provide_code: bool) -> str:
+    """is_lesson=True ve can_provide_code=False iken çözüm kodu veya doğrudan '</h1> ekle' gibi kod sızıntılarını temizler."""
+    cleaned = (text or "").strip()
+    if not is_lesson or can_provide_code:
+        return cleaned
+    if "```" in cleaned:
+        cleaned = re.sub(r"```.*?```", "", cleaned, flags=re.S).strip()
+    # Eksik kapanış/yeni etiket doğrudan önerisi ("</h1> ekle", "<p> yaz" vb.) varsa kavramsal ifadeye çevir
+    if re.search(r"</?[a-zA-Z][a-zA-Z0-9]*[^>]*>\s*(?:ekle|yaz|koy|kullan|kapat)", cleaned, re.I):
+        cleaned = re.sub(
+            r"`?</?[a-zA-Z][a-zA-Z0-9]*[^>]*>`?\s*(?:ekle\w*|yaz\w*|koy\w*|kullan\w*)",
+            "eksik olan açılış/kapanış etiketini kontrol et",
+            cleaned,
+            flags=re.I,
+        )
+    return cleaned
+
+
+def generate_fallback_line_explanations(
+    code: str,
+    language: str,
+    is_lesson: bool = False,
+    can_provide_code: bool = True,
+) -> Dict[str, Any]:
+    lang = (language or "html").strip().lower()
+    active_lines = _parse_active_code_lines(code, lang)
+    if not active_lines:
+        return {
+            "lines": [],
+            "warnings": ["Editörde analiz edilecek kod satırı bulunamadı."],
+            "verdict": "Henüz çalıştırılabilir kod yazılmamış; ilk kod satırını yazıp tekrar deneyebilirsin.",
+        }
+
+    lines_out: List[Dict[str, Any]] = []
+    for item in active_lines:
+        category, explanation = _classify_fallback_line(item["code"], lang, item["is_comment"])
+        lines_out.append({
+            "line": item["line"],
+            "code": item["code"][:160],
+            "category": category,
             "explanation": explanation,
         })
 
-    if not lines_out:
-        lines_out.append({"line": 1, "code": "", "explanation": "Analiz edilecek boş olmayan kod satırı bulunamadı."})
+    exec_lines = [ln for ln in active_lines if not ln["is_comment"]]
+    warnings = _detect_static_warnings(active_lines, lang, is_lesson=is_lesson)
+
+    if not exec_lines:
+        verdict = (
+            "Henüz çalıştırılabilir kod yazılmamış; editörde yalnızca yorum/görev notları bulunuyor. "
+            "Görev notundaki yönergeyi inceleyip ilk kod satırını yazarak başlamaya ne dersin?"
+            if is_lesson
+            else "Henüz çalıştırılabilir kod yazılmamış; editörde yalnızca yorum satırları var. Çalıştırılabilir kod ekleyip tekrar analiz edebilirsin."
+        )
+    elif warnings:
+        verdict = (
+            "Mevcut satırların incelendi ancak bazı yapısal eksikler görünüyor. Yukarıdaki uyarılara bakarak hangi satırı düzeltmen gerektiğini düşünüyorsun?"
+            if is_lesson
+            else "Kod satır satır incelendi; uyarılardaki yapısal eksikleri giderip tekrar çalıştırman önerilir."
+        )
+    else:
+        verdict = (
+            f"{lang.upper()} kodundaki {len(exec_lines)} çalıştırılabilir satır incelendi. Görev gereksinimlerinin tamamını karşılayıp karşılamadığını nasıl doğrulayabilirsin?"
+            if is_lesson
+            else f"{lang.upper()} kodundaki {len(exec_lines)} çalıştırılabilir satır incelendi; okunabilirlik için anlamlı isimlendirme ve küçük modüller kullanmaya devam edebilirsin."
+        )
 
     return {
-        "lines": lines_out[:40],
-        "verdict": (
-            f"{lang.upper()} kodun satır satır incelendi ({len(lines_out)} aktif satır). "
-            f"Her satırın görevini kontrol edip değişken adları ile kapanış karakterlerinin tutarlı olduğundan emin ol."
-        ),
+        "lines": lines_out,
+        "warnings": warnings,
+        "verdict": verdict,
     }
 
 
-def explain_code_with_llm(code: str, language: str, is_lesson: bool = False) -> Dict[str, Any]:
-    lang = (language or "html").strip().lower()
-    numbered_code = "\n".join(
-        f"{idx}: {line}" for idx, line in enumerate(code.splitlines()[:60], start=1) if line.strip()
+def explain_code_with_llm(req: ExplainCodeRequest) -> Dict[str, Any]:
+    lang = (req.language or "html").strip().lower()
+    is_lesson = bool(
+        req.is_lesson
+        or (req.mode or "").lower() in ("lesson_line_explain", "lesson_socratic")
+        or (req.active_view or "").lower() == "lesson"
     )
-    if not numbered_code:
-        return generate_fallback_line_explanations(code, lang)
+    can_provide_code = (
+        bool(req.can_provide_code)
+        if req.can_provide_code is not None
+        else (not is_lesson)
+    )
+    persona = (req.persona_name or ("COD+ Koç" if is_lesson else "COD+ Asistan")).strip()
 
-    if is_lesson:
-        mode_instruction = (
-            "BU KOD BİR DERS EKRANINDAN GELDİ: Hazır çözümü veya kopyala-yapıştır düzeltilmiş kodu SIZDIRMA. "
-            "Her satırın mantığını pedagojik olarak açıkla ve 'verdict' kısmında öğrenciyi düşündüren Sokratik bir kontrol sorusu sor."
+    active_lines = _parse_active_code_lines(req.code or "", lang)
+    if not active_lines:
+        return {
+            "lines": [],
+            "warnings": ["Editörde analiz edilecek kod satırı bulunamadı."],
+            "verdict": "Henüz çalıştırılabilir kod yazılmamış; önce editöre kod yazmalısın.",
+        }
+
+    exec_lines = [ln for ln in active_lines if not ln["is_comment"]]
+    static_warnings = _detect_static_warnings(active_lines, lang, is_lesson=is_lesson)
+
+    # Sadece yorum/görev notundan oluşuyorsa deterministik olarak kesin doğru yanıt üret (asla "onaylandı" deme!)
+    if not exec_lines:
+        return generate_fallback_line_explanations(req.code, lang, is_lesson=is_lesson, can_provide_code=can_provide_code)
+
+    numbered_code = "\n".join(
+        f"{item['line']} {'[YORUM_SATIRI]' if item['is_comment'] else '[KOD]'}: {item['code']}"
+        for item in active_lines
+    )
+
+    lesson_ctx = f"\nAktif Ders: {req.lesson_title} (ID: {req.lesson_id})" if (is_lesson and req.lesson_title) else ""
+
+    if is_lesson and not can_provide_code:
+        mode_rules = (
+            f"MOD: DERS İÇİ SATIR AÇIKLAMA ({persona} / lesson_line_explain — SOKRATİK KURAL):\n"
+            "- Kullanıcının mevcut yazdığı satırları teknik olarak doğru ve sade Türkçe ile açıkla.\n"
+            "- ASLA kullanıcının henüz yazmadığı çözüm kodunu veya eksik kapanış/etiket kodunu (ör. '</h1> ekle', '<p> yaz', hazır kod bloğu vb.) CEVAP OLARAK VERME!\n"
+            "- Eksikleri sadece kavramsal olarak belirt (ör. 'Başlık etiketinin kapanışı eksik görünüyor') ve 'verdict' kısmını düşündürücü kısa bir Sokratik soru ile bitir."
         )
     else:
-        mode_instruction = (
-            "BU KOD SERBEST IDE / PROJE EKRANINDAN GELDİ: Her satırın işlevini net açıkla; "
-            "'verdict' kısmında ise kod için somut performans, güvenlik ve temiz kod iyileştirme önerisi ver."
+        mode_rules = (
+            f"MOD: SERBEST IDE / PROJE SATIR AÇIKLAMA ({persona} / ide_line_explain):\n"
+            "- Her satırın ne yaptığını sade, teknik olarak doğru Türkçe ile açıkla.\n"
+            "- Varsa sözdizimi/mantık hatalarını 'warnings' dizisine ekle; 'verdict' kısmında performans, temiz kod ve düzeltme önerisi ver."
         )
 
-    prompt = f"""Sen COD+ 2026 platformunun Satır Satır Kod Analizi ve Danışman İnceleme Motorusun.
-Aşağıdaki {lang.upper()} kodunu satır satır incele.
-{mode_instruction}
+    prompt = f"""Sen COD+ 2026 platformunun **{persona}** kimliğiyle çalışan Satır Satır Kod Analiz Motorusun.
+Dil: {lang.upper()}{lesson_ctx}
 
-KESİN FORMAT KURALI:
-SADECE geçerli bir JSON nesnesi döndür (Markdown çiti veya ekstra açıklama yazma):
+{mode_rules}
+
+KESİN TEKNİK KURALLAR:
+1. Aşağıda verilen HER satırı, verilen GERÇEK satır numarasını ("line") hiç değiştirmeden açıkla; boş satırların atlanmış olması tamamen normaldir, bu yüzden boş satır atlandığına dair `warnings` uyarısı EKLEME.
+2. `[YORUM_SATIRI]` olarak işaretli satırlar (HTML `<!-- ... -->`, SQL `-- ...`, `//`, `#`, `/* ... */`) ASLA değişken ataması olarak açıklanamaz! Bunların `category` değeri mutlaka `"Yorum / Görev Notu"` ve açıklaması "Bu satır açıklama/görev notudur, çalıştırılmaz." anlamında olmalıdır.
+3. Çalıştırılabilir kod azsa veya hata varsa ASLA "kod standartlara uygundur / onaylandı" deme; gerçekçi ol.
+4. `category` alanı için temiz, kısa ve tek bir kategori adı yaz (ör. `"HTML Etiketi"`, `"Yorum / Görev Notu"`, `"Fonksiyon"`, `"Değişken"`, `"SQL Sorgusu"`, `"Stil Kuralı"`, `"Akış Kontrolü"`, `"Çıktı / İşlem"`; sonuna asla `"vb."` yazma).
+5. SADECE geçerli bir JSON nesnesi döndür (Markdown çiti veya dış metin yazma):
 {{
   "lines": [
     {{
       "line": 1,
-      "code": "ilgili satırdaki kod",
-      "explanation": "Bu satırın ne yaptığını ve varsa olası hata/iyileştirme noktasını anlatan kısa Türkçe açıklama"
+      "code": "ilgili satırın kendisi",
+      "category": "HTML Etiketi",
+      "explanation": "Bu satırın ne yaptığının sade, teknik olarak doğru Türkçe açıklaması"
     }}
   ],
-  "verdict": "Genel değerlendirme (ders içi ise Sokratik soru; proje/serbest IDE ise performans ve temiz kod önerisi)"
+  "warnings": [
+    "Varsa kapanmamış etiket, sözdizimi hatası veya eksiklik uyarısı (yoksa boş dizi [])"
+  ],
+  "verdict": "Kodun genel durumu hakkında kısa ve gerçekçi özet değerlendirme"
 }}
 
-İNCELENECEK KOD ({lang.upper()}):
+İNCELENECEK SATIRLAR ({lang.upper()}):
 {numbered_code}
 """
 
@@ -1439,7 +1621,7 @@ SADECE geçerli bir JSON nesnesi döndür (Markdown çiti veya ekstra açıklama
                 model=OPENAI_MODEL,
                 temperature=0.2,
                 messages=[
-                    {"role": "system", "content": "Sadece geçerli JSON döndüren Türkçe bir kod analiz asistanısın."},
+                    {"role": "system", "content": "Sadece geçerli JSON döndüren Türkçe bir kod analiz motorusun."},
                     {"role": "user", "content": prompt},
                 ],
             )
@@ -1449,29 +1631,74 @@ SADECE geçerli bir JSON nesnesi döndür (Markdown çiti veya ekstra açıklama
 
     parsed = _extract_json_object(raw_output)
     if parsed and isinstance(parsed.get("lines"), list) and len(parsed["lines"]) > 0:
-        clean_lines = []
-        for idx, item in enumerate(parsed["lines"], start=1):
-            if not isinstance(item, dict):
-                continue
-            clean_lines.append({
-                "line": int(item.get("line", idx)) if str(item.get("line", "")).isdigit() else idx,
-                "code": str(item.get("code", "")).strip()[:160],
-                "explanation": str(item.get("explanation", "")).strip(),
-            })
-        if clean_lines:
-            return {
-                "lines": clean_lines,
-                "verdict": str(parsed.get("verdict") or "Kodun satır satır analiz edildi.").strip(),
-            }
+        # LLM çıktılarını gerçek satır numaralarıyla eşleştirip yorum/Sokratik kuralları deterministik garanti altına al
+        llm_by_line: Dict[int, Dict[str, Any]] = {}
+        llm_list = [item for item in parsed["lines"] if isinstance(item, dict)]
+        for item in llm_list:
+            raw_ln = item.get("line")
+            if isinstance(raw_ln, int) or (isinstance(raw_ln, str) and raw_ln.isdigit()):
+                llm_by_line[int(raw_ln)] = item
 
-    return generate_fallback_line_explanations(code, lang)
+        clean_lines: List[Dict[str, Any]] = []
+        for pos, src in enumerate(active_lines):
+            matched = llm_by_line.get(src["line"]) or (llm_list[pos] if pos < len(llm_list) else {})
+            fb_cat, fb_exp = _classify_fallback_line(src["code"], lang, src["is_comment"])
+
+            if src["is_comment"]:
+                # Yorum satırlarını asla değişken ataması olarak bırakma
+                cat = "Yorum / Görev Notu"
+                raw_exp = str(matched.get("explanation") or "").strip()
+                if not raw_exp or "değişken" in raw_exp.lower() or "atama" in raw_exp.lower():
+                    exp = fb_exp
+                else:
+                    exp = raw_exp
+            else:
+                cat = re.sub(r"\s*vb\.?$", "", str(matched.get("category") or fb_cat).strip(), flags=re.I)[:60]
+                exp = str(matched.get("explanation") or fb_exp).strip()
+                exp = _sanitize_lesson_explain_text(exp, is_lesson=is_lesson, can_provide_code=can_provide_code)
+
+            clean_lines.append({
+                "line": src["line"],
+                "code": src["code"][:160],
+                "category": cat,
+                "explanation": exp,
+            })
+
+        llm_warnings = parsed.get("warnings") if isinstance(parsed.get("warnings"), list) else []
+        raw_warnings = [
+            str(x).strip()
+            for x in llm_warnings
+            if str(x).strip() and "boş satır" not in str(x).lower() and "satır atlan" not in str(x).lower()
+        ]
+        if not raw_warnings and static_warnings:
+            raw_warnings = list(static_warnings)
+
+        warnings_clean: List[str] = []
+        seen_w = set()
+        for w in raw_warnings:
+            w_safe = _sanitize_lesson_explain_text(w, is_lesson=is_lesson, can_provide_code=can_provide_code)
+            key = w_safe.lower()
+            if w_safe and key not in seen_w:
+                warnings_clean.append(w_safe)
+                seen_w.add(key)
+
+        verdict = str(parsed.get("verdict") or "Kodun satır satır analiz edildi.").strip()
+        verdict = _sanitize_lesson_explain_text(verdict, is_lesson=is_lesson, can_provide_code=can_provide_code)
+
+        return {
+            "lines": clean_lines,
+            "warnings": warnings_clean,
+            "verdict": verdict,
+        }
+
+    return generate_fallback_line_explanations(req.code, lang, is_lesson=is_lesson, can_provide_code=can_provide_code)
 
 
 @app.get("/api/ai/health")
 def health() -> Dict[str, Any]:
     return {
         "status": "ok",
-        "version": "3.1.0",
+        "version": "3.2.0",
         "provider": AI_PROVIDER,
         "model": GEMINI_MODEL if AI_PROVIDER == "gemini" else OPENAI_MODEL,
         "dataset_rows": len(DATASET_ROWS),
@@ -1489,7 +1716,7 @@ def health() -> Dict[str, Any]:
             "general_assistant",
             "null_lesson_isolation",
             "student_weakness_and_lesson_recommendations",
-            "explain_code_lesson_and_ide_modes",
+            "explain_code_v2_categories_warnings_comment_guard",
             "chat_history",
             "safe_html_code_blocks",
         ],
@@ -1639,14 +1866,10 @@ def explain_code(req: ExplainCodeRequest) -> Dict[str, Any]:
     if not code:
         return {
             "lines": [],
-            "verdict": "Analiz edebilmem için önce editöre bir miktar kod yazmalısın.",
+            "warnings": ["Editörde analiz edilecek kod satırı bulunamadı."],
+            "verdict": "Henüz çalıştırılabilir kod yazılmamış; analiz edebilmem için önce editöre kod yazmalısın.",
         }
-    is_lesson = bool(
-        req.is_lesson
-        or (req.mode or "").lower() == "lesson_socratic"
-        or (req.active_view or "").lower() == "lesson"
-    )
-    return explain_code_with_llm(code, req.language, is_lesson=is_lesson)
+    return explain_code_with_llm(req)
 
 
 @app.post("/api/ai/chat")
