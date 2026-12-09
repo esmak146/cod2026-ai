@@ -1740,7 +1740,7 @@ KESİN TEKNİK KURALLAR:
 def health() -> Dict[str, Any]:
     return {
         "status": "ok",
-        "version": "4.0.0",
+        "version": "4.1.0",
         "brand": {"assistant": "COD+ Asistan", "mentor": "COD+ AI Mentör"},
         "provider": AI_PROVIDER,
         "model": GEMINI_MODEL if AI_PROVIDER == "gemini" else OPENAI_MODEL,
@@ -1756,6 +1756,7 @@ def health() -> Dict[str, Any]:
             "POST /api/ai/explain-code",
             "POST /api/ai/student-analysis",
             "POST /api/ai/mentor",
+            "POST /api/ai/mentor/workflow",
             "POST /api/ai/mentor-decision-support",
             "POST /api/ai/mentor-learn",
             "GET /api/ai/health",

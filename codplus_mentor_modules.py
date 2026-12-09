@@ -265,21 +265,33 @@ class MistakeItem(BaseModel):
 
 class StudentAnalysisRequest(BaseModel):
     scope: str = "general_self"  # "single_student" | "general_self"
-    requesterRole: str = "ogrenci"  # "danisman" | "ogrenci"
+    requesterRole: Optional[str] = None  # "danisman" | "ogrenci"
+    requester_role: Optional[str] = None
     studentId: Optional[str] = None
-    studentName: str = "Öğrenci"
+    student_id: Optional[str] = None
+    studentName: Optional[str] = None
+    student_name: Optional[str] = None
     progress: Dict[str, Any] = Field(default_factory=dict)
+    languages: List[Dict[str, Any]] = Field(default_factory=list)
     mistakes: List[Dict[str, Any]] = Field(default_factory=list)
+    focus_topics: List[Any] = Field(default_factory=list)
+    weak_topics: List[Any] = Field(default_factory=list)
     projectStats: Dict[str, Any] = Field(default_factory=dict)
+    project_stats: Dict[str, Any] = Field(default_factory=dict)
 
 
 class MentorWorkflowRequest(BaseModel):
     mode: str = "study_plan"  # "study_plan" | "code_review"
-    # study_plan alanları
+    # study_plan alanları (camelCase + v96 snake_case)
     userId: Optional[str] = None
+    user_id: Optional[str] = None
     studentId: Optional[str] = None
+    email: Optional[str] = None
     studentName: Optional[str] = None
-    weaknesses: Optional[List[Dict[str, Any]]] = None
+    name: Optional[str] = None
+    role: Optional[str] = None
+    level: Optional[Any] = None
+    weaknesses: Optional[List[Any]] = None
     progress: Dict[str, Any] = Field(default_factory=dict)
     mistakes: List[Dict[str, Any]] = Field(default_factory=list)
     backendBaseUrl: Optional[str] = None
@@ -289,6 +301,7 @@ class MentorWorkflowRequest(BaseModel):
     language: str = "javascript"
     fileName: Optional[str] = None
     taskTitle: Optional[str] = None
+    lesson_title: Optional[str] = None
     projectName: Optional[str] = None
 
 
@@ -304,21 +317,105 @@ class MentorDecisionSupportRequest(BaseModel):
 # 4. MODÜL 2: ÖĞRENCİ ANALİZİ (%) — POST /api/ai/student-analysis
 # =============================================================================
 
+def _normalize_student_analysis_req(req: StudentAnalysisRequest) -> Tuple[str, str, str, Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]:
+    student_name = (req.studentName or req.student_name or "Öğrenci").strip()
+    student_id = (req.studentId or req.student_id or "").strip()
+    requester_role = (req.requesterRole or req.requester_role or "ogrenci").strip().lower()
+
+    progress = dict(req.progress or {})
+    if not progress and req.languages:
+        for lg in req.languages:
+            if isinstance(lg, dict):
+                k = str(lg.get("key") or lg.get("name") or "").strip().lower()
+                if k:
+                    progress[k] = int(lg.get("completed") or 0)
+
+    project_stats = dict(req.projectStats or req.project_stats or {})
+
+    mistakes: List[Dict[str, Any]] = [m for m in (req.mistakes or []) if isinstance(m, dict)]
+    if not mistakes and (req.focus_topics or req.weak_topics):
+        primary_lang = "javascript"
+        if req.languages and isinstance(req.languages[0], dict):
+            primary_lang = str(req.languages[0].get("key") or req.languages[0].get("name") or "javascript").lower()
+        raw_topics = list(req.focus_topics or req.weak_topics)
+        weights = [6, 4, 2, 1, 1]
+        for idx, item in enumerate(raw_topics[:5]):
+            if isinstance(item, dict):
+                mistakes.append({
+                    "language": item.get("language") or item.get("lang") or primary_lang,
+                    "topic": item.get("topic") or item.get("title") or "Genel Kavram",
+                    "lessonId": item.get("lessonId") or item.get("lesson_id") or (idx + 1),
+                    "count": int(item.get("count") or item.get("attempts") or weights[min(idx, len(weights) - 1)]),
+                })
+            elif str(item).strip():
+                mistakes.append({
+                    "language": primary_lang,
+                    "topic": str(item).strip(),
+                    "lessonId": max(1, (idx + 1) * 3),
+                    "count": weights[min(idx, len(weights) - 1)],
+                })
+
+    return student_name, student_id, requester_role, progress, mistakes, project_stats
+
+
+def _decorate_student_analysis_response(
+    student_name: str,
+    summary: str,
+    distribution: List[Dict[str, Any]],
+    recommended_lessons: List[Dict[str, Any]],
+    strengths: List[str],
+    action_plan: List[str],
+) -> Dict[str, Any]:
+    """Hem camelCase v4 sözleşmesini hem canlı COD-2026 v96 snake_case alanlarını birlikte döndürür."""
+    error_breakdown = [
+        {
+            "topic": item["topic"],
+            "percentage": item["percentage"],
+            "error_count": item["mistakeCount"],
+        }
+        for item in distribution
+    ]
+    recommended_reviews = [
+        {
+            "language": _format_lang(r.get("language", "")),
+            "lesson_id": r.get("lessonId", 1),
+            "title": r.get("title", "İlgili Ders"),
+            "reason": r.get("reason", "Tekrar önerilen konu."),
+        }
+        for r in recommended_lessons
+    ]
+    return {
+        # v4 standart şema
+        "summary": summary,
+        "mistakeDistribution": distribution,
+        "recommendedLessons": recommended_lessons,
+        "strengths": strengths,
+        "actionPlan": action_plan,
+        # COD-2026 v96 frontend uyumluluk alanları
+        "student_name": student_name,
+        "error_breakdown": error_breakdown,
+        "recommended_reviews": recommended_reviews,
+        "next_action": action_plan[0] if action_plan else "Sıradaki ünitede pratik yap.",
+    }
+
+
 def _build_fallback_student_analysis(
-    req: StudentAnalysisRequest,
+    student_name: str,
+    requester_role: str,
+    progress: Dict[str, Any],
+    project_stats: Dict[str, Any],
     distribution: List[Dict[str, Any]],
     enriched: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    progress = req.progress or {}
     sorted_prog = sorted(
-        [(k, int(v)) for k, v in progress.items() if isinstance(v, (int, float)) and int(v) > 0],
+        [(k, int(v)) for k, v in (progress or {}).items() if isinstance(v, (int, float)) and int(v) > 0],
         key=lambda x: x[1],
         reverse=True,
     )
     top_langs = [_format_lang(k) for k, _ in sorted_prog[:2]]
-    completed_tasks = int((req.projectStats or {}).get("completedTasks") or 0)
-    pending_tasks = int((req.projectStats or {}).get("pendingTasks") or 0)
-    revisions = int((req.projectStats or {}).get("revisions") or 0)
+    completed_tasks = int((project_stats or {}).get("completedTasks") or 0)
+    pending_tasks = int((project_stats or {}).get("pendingTasks") or 0)
+    revisions = int((project_stats or {}).get("revisions") or 0)
 
     strengths: List[str] = []
     if top_langs:
@@ -353,40 +450,42 @@ def _build_fallback_student_analysis(
 
     if enriched:
         top_err = enriched[0]
-        if req.requesterRole == "danisman":
+        if requester_role == "danisman":
             summary = (
-                f"{req.studentName} genel ders ilerlemesinde özellikle {', '.join(top_langs) or 'temel modüllerde'} iyi ilerliyor. "
+                f"{student_name} genel ders ilerlemesinde özellikle {', '.join(top_langs) or 'temel modüllerde'} iyi ilerliyor. "
                 f"Akademik hata kayıtlarının %{top_err['percentage']}'i {top_err['topic']} konusunda yoğunlaşıyor; "
                 f"bu başlıkta hedefli tekrar ve görev takibi performansı hızla yükseltecektir."
             )
         else:
             summary = (
-                f"Harika ilerliyorsun {req.studentName}! Özellikle {', '.join(top_langs) or 'temel konularda'} sağlam bir temel kurmuşsun. "
+                f"Harika ilerliyorsun {student_name}! Özellikle {', '.join(top_langs) or 'temel konularda'} sağlam bir temel kurmuşsun. "
                 f"Hatalarının %{top_err['percentage']}'i {top_err['topic']} konusunda toplandığı için bu konuya odaklanarak hızla seviye atlayabilirsin."
             )
     else:
         summary = (
-            f"{req.studentName} için ders ilerleme ve proje teslim metrikleri dengeli görünüyor. "
+            f"{student_name} için ders ilerleme ve proje teslim metrikleri dengeli görünüyor. "
             f"Henüz belirgin bir hata yoğunluğu oluşmamış; ileri düzey proje görevleriyle pratiği derinleştirmek faydalı olur."
         )
 
-    return {
-        "summary": enforce_brand_identity(summary),
-        "mistakeDistribution": distribution,
-        "recommendedLessons": recommended_lessons,
-        "strengths": strengths[:4],
-        "actionPlan": action_plan[:4],
-    }
+    return _decorate_student_analysis_response(
+        student_name=student_name,
+        summary=enforce_brand_identity(summary),
+        distribution=distribution,
+        recommended_lessons=recommended_lessons,
+        strengths=strengths[:4],
+        action_plan=action_plan[:4],
+    )
 
 
 def run_student_analysis(req: StudentAnalysisRequest) -> Dict[str, Any]:
-    # GİZLİLİK: Özel sohbet veya mesaj geçmişi ASLA okunmaz; yalnızca req içindeki akademik veriler kullanılır.
-    distribution, enriched = compute_mistake_distribution(req.mistakes)
-    fallback = _build_fallback_student_analysis(req, distribution, enriched)
+    # GİZLİLİK: Özel sohbet veya mesaj geçmişi ASLA okunmaz; yalnızca akademik veriler kullanılır.
+    student_name, student_id, requester_role, progress, mistakes, project_stats = _normalize_student_analysis_req(req)
+    distribution, enriched = compute_mistake_distribution(mistakes)
+    fallback = _build_fallback_student_analysis(student_name, requester_role, progress, project_stats, distribution, enriched)
 
     audience_note = (
         "Bu raporu bir DANIŞMAN (öğretim üyesi/mentör) okuyacak; profesyonel, objektif ve pedagojik bir dille yaz."
-        if req.requesterRole == "danisman"
+        if requester_role == "danisman"
         else "Bu raporu doğrudan ÖĞRENCİ okuyacak; motive edici, destekleyici ve doğrudan uygulanabilir Türkçe ile yaz."
     )
 
@@ -398,12 +497,12 @@ GİZLİLİK KURALI:
 - Özel mesajlardan veya özel sohbet geçmişinden bahsetme.
 
 AKADEMİK VERİLER:
-- Kapsam: {req.scope} | İsteyen Rol: {req.requesterRole}
-- Öğrenci: {req.studentName} (ID: {req.studentId or 'belirtilmedi'})
-- Dil Bazlı Tamamlanan Ders Sayıları (progress): {json.dumps(req.progress, ensure_ascii=False)}
+- Kapsam: {req.scope} | İsteyen Rol: {requester_role}
+- Öğrenci: {student_name} (ID: {student_id or 'belirtilmedi'})
+- Dil Bazlı Tamamlanan Ders Sayıları (progress): {json.dumps(progress, ensure_ascii=False)}
 - Kesin Matematiksel Hata Dağılımı (toplam=%100, bunu DEĞİŞTİRME): {json.dumps(distribution, ensure_ascii=False)}
 - Detaylı Hata Kayıtları: {json.dumps(enriched, ensure_ascii=False)}
-- Proje Görev İstatistikleri: {json.dumps(req.projectStats, ensure_ascii=False)}
+- Proje Görev İstatistikleri: {json.dumps(project_stats, ensure_ascii=False)}
 
 KESİN FORMAT KURALI — SADECE geçerli JSON nesnesi döndür:
 {{
@@ -461,17 +560,18 @@ KESİN FORMAT KURALI — SADECE geçerli JSON nesnesi döndür:
         if str(a).strip()
     ] or fallback["actionPlan"]
 
-    return {
-        "summary": summary,
-        "mistakeDistribution": distribution,  # Her zaman matematiksel olarak %100 kesin kod hesabı!
-        "recommendedLessons": clean_recs,
-        "strengths": strengths[:5],
-        "actionPlan": action_plan[:5],
-    }
+    return _decorate_student_analysis_response(
+        student_name=student_name,
+        summary=summary,
+        distribution=distribution,
+        recommended_lessons=clean_recs,
+        strengths=strengths[:5],
+        action_plan=action_plan[:5],
+    )
 
 
 # =============================================================================
-# 5. MODÜL 3: COD+ AI MENTÖR (study_plan & code_review) — POST /api/ai/mentor
+# 5. MODÜL 3: COD+ AI MENTÖR (study_plan & code_review) — POST /api/ai/mentor (+ /workflow)
 # =============================================================================
 
 def _fetch_backend_json(url: str, auth_token: Optional[str] = None) -> Optional[Any]:
@@ -492,13 +592,49 @@ def _fetch_backend_json(url: str, auth_token: Optional[str] = None) -> Optional[
     return None
 
 
+def _decorate_study_plan_response(
+    student_id: str,
+    summary: str,
+    focus_areas: List[str],
+    distribution: List[Dict[str, Any]],
+    days: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    steps = [
+        {
+            "day": f"{d['day']}. Gün",
+            "topic": d["title"],
+            "action": " · ".join(d.get("tasks") or [d.get("goal", "")]),
+        }
+        for d in days
+    ]
+    weekly_goal = days[-1]["goal"] if days else "Haftalık odak konularında hatasız mini proje tamamlamak."
+    return {
+        "mode": "study_plan",
+        "persona": "COD+ AI Mentör",
+        "title": "COD+ AI Mentör · 7 Günlük Kişiselleştirilmiş Çalışma Planı",
+        "studentId": student_id,
+        "summary": summary,
+        "focusAreas": focus_areas,
+        "focus_areas": focus_areas,
+        "mistakeDistribution": distribution,
+        "days": days,
+        "steps": steps,
+        "weekly_goal": weekly_goal,
+    }
+
+
 def _run_study_plan(req: MentorWorkflowRequest) -> Dict[str, Any]:
-    uid = (req.userId or req.studentId or "").strip()
-    student_name = req.studentName or uid or "Öğrenci"
+    uid = (req.userId or req.user_id or req.studentId or req.email or "").strip()
+    student_name = (req.studentName or req.name or uid or "Öğrenci").strip()
+    lang_fallback = (req.language or "javascript").strip().lower()
 
     weaknesses: List[Dict[str, Any]] = []
     if req.weaknesses:
-        weaknesses.extend(w for w in req.weaknesses if isinstance(w, dict))
+        for idx, w in enumerate(req.weaknesses):
+            if isinstance(w, dict):
+                weaknesses.append(w)
+            elif str(w).strip():
+                weaknesses.append({"language": lang_fallback, "topic": str(w).strip(), "count": max(1, 5 - idx)})
     if req.mistakes:
         weaknesses.extend(m for m in req.mistakes if isinstance(m, dict))
 
@@ -522,10 +658,10 @@ def _run_study_plan(req: MentorWorkflowRequest) -> Dict[str, Any]:
                 weaknesses.append(w)
         for dw in prof.get("detected_weaknesses") or []:
             if isinstance(dw, dict) and dw.get("weakness"):
-                weaknesses.append({"language": dw.get("lang", "genel"), "topic": dw["weakness"], "count": 2})
+                weaknesses.append({"language": dw.get("lang", lang_fallback), "topic": dw["weakness"], "count": 2})
 
     distribution, enriched = compute_mistake_distribution(weaknesses)
-    focus_areas = [d["topic"] for d in distribution[:3]] or ["Temel Algoritma ve Sözdizimi", "Modüler Kodlama ve Hata Ayıklama"]
+    focus_areas = [d["topic"] for d in distribution[:3]] or [f"{_format_lang(lang_fallback)} Temel Pekiştirme", "Hata Ayıklama ve Mini Proje"]
 
     fallback_days = [
         {"day": 1, "title": f"Temel Tekrar: {focus_areas[0]}", "durationMinutes": 45, "tasks": [f"{focus_areas[0]} ders notlarını incele", "2 temel alıştırma çöz"], "goal": "Kavramsal eksikleri netleştirmek"},
@@ -536,23 +672,21 @@ def _run_study_plan(req: MentorWorkflowRequest) -> Dict[str, Any]:
         {"day": 6, "title": "Kod İnceleme & İyileştirme", "durationMinutes": 45, "tasks": ["Yazdığın kodu COD+ AI Mentör ile incelet", "Güvenlik ve performans önerilerini uygula"], "goal": "Üretim kalitesinde kod yazmak"},
         {"day": 7, "title": "Haftalık Değerlendirme & Tekrar", "durationMinutes": 35, "tasks": ["Quiz tekrar testini çöz", "Haftalık ilerleme yüzdesini kontrol et"], "goal": "Kazanımları kalıcı hale getirmek"},
     ]
-    fallback_result = {
-        "mode": "study_plan",
-        "persona": "COD+ AI Mentör",
-        "studentId": uid or "genel",
-        "summary": enforce_brand_identity(
+    fallback_result = _decorate_study_plan_response(
+        student_id=uid or "genel",
+        summary=enforce_brand_identity(
             f"{student_name} için akademik zayıflık kayıtlarına göre {', '.join(focus_areas[:2])} odaklı 7 günlük somut çalışma planı hazırlandı."
         ),
-        "focusAreas": focus_areas,
-        "mistakeDistribution": distribution,
-        "days": fallback_days,
-    }
+        focus_areas=focus_areas,
+        distribution=distribution,
+        days=fallback_days,
+    )
 
     prompt = f"""Sen **COD+ AI Mentör** sistemisin. (Asla eski bot isimleri kullanma.)
 Öğrencinin yalnızca akademik zayıf konu kayıtlarına göre **7 günlük kişiselleştirilmiş, somut ve uygulanabilir** bir çalışma planı üret.
 
 ÖĞRENCİ AKADEMİK VERİLERİ:
-- Öğrenci: {student_name} (ID: {uid or 'belirtilmedi'})
+- Öğrenci: {student_name} (ID: {uid or 'belirtilmedi'}, Dil: {_format_lang(lang_fallback)}, Seviye: {req.level or 'belirtilmedi'})
 - Ders İlerlemesi: {json.dumps(req.progress, ensure_ascii=False)}
 - Zayıf Konular & Hata Dağılımı: {json.dumps(enriched or weaknesses, ensure_ascii=False)}
 
@@ -591,14 +725,38 @@ SADECE geçerli JSON döndür (tam olarak 7 gün):
     if len(clean_days) < 7:
         return fallback_result
 
+    return _decorate_study_plan_response(
+        student_id=uid or "genel",
+        summary=enforce_brand_identity(str(parsed.get("summary") or fallback_result["summary"]).strip()),
+        focus_areas=[enforce_brand_identity(str(x).strip()) for x in (parsed.get("focusAreas") or focus_areas) if str(x).strip()][:4],
+        distribution=distribution,
+        days=clean_days,
+    )
+
+
+def _decorate_code_review_response(
+    score: int,
+    summary: str,
+    bugs: List[str],
+    sec_perf: List[str],
+    tips: List[str],
+) -> Dict[str, Any]:
+    """Hem v4 standart şemayı hem canlı COD-2026 v96 kart alanlarını birlikte döndürür."""
     return {
-        "mode": "study_plan",
-        "persona": "COD+ AI Mentör",
-        "studentId": uid or "genel",
-        "summary": enforce_brand_identity(str(parsed.get("summary") or fallback_result["summary"]).strip()),
-        "focusAreas": [enforce_brand_identity(str(x).strip()) for x in (parsed.get("focusAreas") or focus_areas) if str(x).strip()][:4],
-        "mistakeDistribution": distribution,
-        "days": clean_days,
+        # v4 standart şema
+        "score": score,
+        "summary": summary,
+        "bugs": bugs,
+        "securityAndPerformance": sec_perf,
+        "lineByLineTips": tips,
+        # COD-2026 v96 frontend kart uyumluluk alanları
+        "title": f"COD+ AI Mentör · Detaylı Kod İncelemesi (Skor: {score}/100)",
+        "issues": bugs,
+        "performance_tips": tips,
+        "security_tips": sec_perf,
+        "socratic_hints": [
+            "Tespit edilen noktalardan ilk olarak hangisini düzelterek test etmek istersin?"
+        ],
     }
 
 
@@ -642,36 +800,36 @@ def _fallback_code_review(code: str, language: str) -> Dict[str, Any]:
         tips.append("Kod temel yapıda düzenli görünüyor; uç durumlar (boş/null girdi) için birim testleri eklemen faydalı olur.")
 
     score = max(25, min(98, score))
-    return {
-        "score": score,
-        "summary": enforce_brand_identity(
+    return _decorate_code_review_response(
+        score=score,
+        summary=enforce_brand_identity(
             f"{_format_lang(language)} kod dosyası ({len(lines)} satır) COD+ AI Mentör tarafından incelendi; "
             f"{len(bugs)} olası hata ve {len(sec_perf)} güvenlik/performans iyileştirme noktası tespit edildi."
         ),
-        "bugs": bugs,
-        "securityAndPerformance": sec_perf,
-        "lineByLineTips": tips[:6],
-    }
+        bugs=bugs,
+        sec_perf=sec_perf,
+        tips=tips[:6],
+    )
 
 
 def _run_code_review(req: MentorWorkflowRequest) -> Dict[str, Any]:
     code = (req.code or "").strip()
     lang = (req.language or "javascript").strip().lower()
     if not code:
-        return {
-            "score": 0,
-            "summary": "İncelenecek kod içeriği boş gönderildi.",
-            "bugs": ["Kod içeriği bulunamadı."],
-            "securityAndPerformance": [],
-            "lineByLineTips": ["İnceleme için en az bir kod dosyası veya kod bloğu gönderin."],
-        }
+        return _decorate_code_review_response(
+            score=0,
+            summary="İncelenecek kod içeriği boş gönderildi.",
+            bugs=["Kod içeriği bulunamadı."],
+            sec_perf=[],
+            tips=["İnceleme için en az bir kod dosyası veya kod bloğu gönderin."],
+        )
 
     fallback = _fallback_code_review(code, lang)
     numbered = "\n".join(f"{i}: {ln}" for i, ln in enumerate(code.splitlines()[:120], start=1))
 
     prompt = f"""Sen **COD+ AI Mentör** kod inceleme (Code Review) uzmanısın. (Asla eski bot isimleri kullanma.)
 Aşağıdaki {_format_lang(lang)} kod dosyasını profesyonel yazılım mühendisliği standartlarına göre incele.
-- Dosya: {req.fileName or 'belirtilmedi'} | Görev: {req.taskTitle or 'belirtilmedi'} | Proje: {req.projectName or 'belirtilmedi'}
+- Dosya: {req.fileName or 'belirtilmedi'} | Görev/Ders: {req.taskTitle or req.lesson_title or 'belirtilmedi'} | Proje: {req.projectName or 'belirtilmedi'}
 
 KESİN FORMAT — SADECE geçerli JSON nesnesi döndür:
 {{
@@ -700,13 +858,13 @@ KOD ({_format_lang(lang)}):
             return default
         return [enforce_brand_identity(str(x).strip()) for x in val if str(x).strip()][:10]
 
-    return {
-        "score": score,
-        "summary": enforce_brand_identity(str(parsed.get("summary") or fallback["summary"]).strip()),
-        "bugs": _clean_str_list(parsed.get("bugs"), fallback["bugs"]),
-        "securityAndPerformance": _clean_str_list(parsed.get("securityAndPerformance"), fallback["securityAndPerformance"]),
-        "lineByLineTips": _clean_str_list(parsed.get("lineByLineTips"), fallback["lineByLineTips"]),
-    }
+    return _decorate_code_review_response(
+        score=score,
+        summary=enforce_brand_identity(str(parsed.get("summary") or fallback["summary"]).strip()),
+        bugs=_clean_str_list(parsed.get("bugs"), fallback["bugs"]),
+        sec_perf=_clean_str_list(parsed.get("securityAndPerformance"), fallback["securityAndPerformance"]),
+        tips=_clean_str_list(parsed.get("lineByLineTips"), fallback["lineByLineTips"]),
+    )
 
 
 # =============================================================================
@@ -744,7 +902,6 @@ def run_mentor_decision_support(req: MentorDecisionSupportRequest) -> Dict[str, 
             "privacyNotice": "Yalnızca görev teslim, onay ve revizyon kayıtları incelenir; özel sohbetlere erişilmez.",
         }
 
-    # Öğrenci + Görev bazında revizyon ve destek ihtiyacı gruplaması
     grouped: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for ev in events:
         etype = str(ev.get("type") or ev.get("event_type") or ev.get("action") or "").lower()
@@ -775,7 +932,6 @@ def run_mentor_decision_support(req: MentorDecisionSupportRequest) -> Dict[str, 
         elif feedback:
             rec["notes"].append(feedback[:160])
 
-    # Revizyonda takılan veya not birikmiş görevleri önceliklendir
     candidates = sorted(
         grouped.values(),
         key=lambda x: (not x["approved"], x["revisionCount"], len(x["notes"])),
@@ -882,6 +1038,7 @@ def student_analysis_endpoint(req: StudentAnalysisRequest, request: Request) -> 
 
 
 @mentor_router.post("/api/ai/mentor")
+@mentor_router.post("/api/ai/mentor/workflow")
 def mentor_workflow_endpoint(req: MentorWorkflowRequest, request: Request) -> Dict[str, Any]:
     verify_codplus_auth(request)
     mode = (req.mode or "study_plan").strip().lower()
