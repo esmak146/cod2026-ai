@@ -26,9 +26,18 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+
+from codplus_mentor_modules import (
+    LLM_TIMEOUT_MS,
+    LLM_TIMEOUT_SECONDS,
+    enforce_brand_identity,
+    is_auth_enforced,
+    mentor_router,
+    verify_codplus_auth,
+)
 
 load_dotenv()
 
@@ -158,16 +167,20 @@ MENTOR_TONE_SIGNALS: Dict[str, List[str]] = {
 
 
 class ChatRequest(BaseModel):
-    prompt: str
+    prompt: Optional[str] = None
+    message: Optional[str] = None
     mode: Optional[str] = None
     persona_name: Optional[str] = None
     user_id: Optional[str] = None
+    userId: Optional[str] = None
     email: Optional[str] = None
     user: str = "Geliştirici"
     role: str = "ogrenci"
     user_rank: Optional[str] = None
     can_provide_code: Optional[bool] = None
     language: str = "HTML"
+    lessonId: Optional[Any] = None
+    currentCode: Optional[str] = None
     hint_tier: Optional[int] = None
     conversation_history: List[Dict[str, Any]] = Field(default_factory=list)
     mentor_advices: List[Dict[str, Any]] = Field(default_factory=list)
@@ -250,7 +263,7 @@ def save_json_store(path: Path, data: Any) -> None:
 
 DATASET_ROWS = load_jsonl(DATASET_PATH)
 
-app = FastAPI(title="COD+ 2026 4-Modlu Yapay Zeka API", version="3.2.0")
+app = FastAPI(title="COD+ 2026 — COD+ Asistan & COD+ AI Mentör API", version="4.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -258,11 +271,35 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(mentor_router)
+
+
+def _normalize_chat_request(req: ChatRequest) -> ChatRequest:
+    """Yeni kısa sözleşmedeki (message, userId, lessonId, currentCode) alanlarını mevcut pipeline'a hizalar."""
+    if not req.prompt and req.message:
+        req.prompt = req.message
+    req.prompt = (req.prompt or "").strip()
+    if not req.user_id and req.userId:
+        req.user_id = req.userId
+    if req.context is None:
+        req.context = {}
+    if req.lessonId is not None and req.context.get("lesson_id") is None:
+        req.context["lesson_id"] = req.lessonId
+    if req.currentCode is not None and not req.context.get("student_code"):
+        req.context["student_code"] = req.currentCode
+    raw_mode = (req.mode or "").strip().lower()
+    if raw_mode == "hint":
+        req.context.setdefault("chat_submode", "hint")
+    elif raw_mode == "explain":
+        req.context.setdefault("chat_submode", "explain")
+    elif raw_mode == "debug":
+        req.context.setdefault("chat_submode", "debug")
+    return req
 
 
 def resolve_user_key(req: ChatRequest) -> str:
     ctx = req.context or {}
-    for candidate in (req.user_id, req.email, ctx.get("user_id"), ctx.get("email"), req.user):
+    for candidate in (req.user_id, req.userId, req.email, ctx.get("user_id"), ctx.get("email"), req.user):
         if candidate and str(candidate).strip():
             return str(candidate).strip()
     return "Geliştirici"
@@ -286,11 +323,11 @@ def resolve_persona_name(req: ChatRequest, mode: str) -> str:
     ctx = req.context or {}
     for candidate in (req.persona_name, ctx.get("persona_name")):
         if candidate and str(candidate).strip():
-            return str(candidate).strip()
+            return enforce_brand_identity(str(candidate).strip())
     defaults = {
-        "lesson_socratic": "COD+ Koç",
+        "lesson_socratic": "COD+ Asistan",
         "project_copilot": "COD+ Asistan",
-        "mentor_clone": "COD+ Mentör",
+        "mentor_clone": "COD+ AI Mentör",
         "general_assistant": "COD+ Asistan",
     }
     return defaults.get(mode, "COD+ Asistan")
@@ -303,9 +340,12 @@ def resolve_mode(req: ChatRequest) -> str:
         "lesson": "lesson_socratic",
         "socratic": "lesson_socratic",
         "lesson_socratic": "lesson_socratic",
+        "hint": "lesson_socratic",
         "copilot": "project_copilot",
         "project": "project_copilot",
         "project_copilot": "project_copilot",
+        "debug": "general_assistant",
+        "explain": "general_assistant",
         "mentor": "mentor_clone",
         "clone": "mentor_clone",
         "mentor_clone": "mentor_clone",
@@ -1273,29 +1313,30 @@ def call_llm_provider(
     if AI_PROVIDER == "gemini" and GEMINI_API_KEY and "BURAYA" not in GEMINI_API_KEY:
         try:
             from google import genai
-            client = genai.Client(api_key=GEMINI_API_KEY)
+            from google.genai import types
+            client = genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(timeout=LLM_TIMEOUT_MS))
             response = client.models.generate_content(
                 model=GEMINI_MODEL,
                 contents=f"{system_prompt}\n\nKULLANICI MESAJI:\n{req.prompt}",
             )
             raw_text = (response.text or "").strip()
             if raw_text:
-                return apply_socratic_guardrail(raw_text, req, mode, can_provide_code, hint_tier), False
+                return enforce_brand_identity(apply_socratic_guardrail(raw_text, req, mode, can_provide_code, hint_tier)), False
             logger.warning("Gemini boş yanıt döndürdü, yedek motora geçiliyor.")
         except Exception as exc:
-            logger.error("Gemini API çağrısında hata (yedek moda geçiliyor): %s", exc)
+            logger.error("Gemini API çağrısında hata/zaman aşımı (yedek moda geçiliyor): %s", exc)
             return (
-                generate_fallback_reply(
+                enforce_brand_identity(generate_fallback_reply(
                     req, mode, can_provide_code, hint_tier, mentor_rules, mentor_profile,
                     student_prof, rag_examples, detected_weakness, recommended_lessons
-                ),
+                )),
                 True,
             )
 
     if AI_PROVIDER == "openai" and OPENAI_API_KEY and "BURAYA" not in OPENAI_API_KEY:
         try:
             from openai import OpenAI
-            client = OpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL)
+            client = OpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL, timeout=float(LLM_TIMEOUT_SECONDS))
             messages = [{"role": "system", "content": system_prompt}]
             for h in chat_history:
                 messages.append({"role": h["role"], "content": h["content"]})
@@ -1307,15 +1348,15 @@ def call_llm_provider(
             )
             raw_text = (completion.choices[0].message.content or "").strip()
             if raw_text:
-                return apply_socratic_guardrail(raw_text, req, mode, can_provide_code, hint_tier), False
+                return enforce_brand_identity(apply_socratic_guardrail(raw_text, req, mode, can_provide_code, hint_tier)), False
             logger.warning("OpenAI-uyumlu sağlayıcı boş yanıt döndürdü, yedek motora geçiliyor.")
         except Exception as exc:
-            logger.error("OpenAI API çağrısında hata (yedek moda geçiliyor): %s", exc)
+            logger.error("OpenAI API çağrısında hata/zaman aşımı (yedek moda geçiliyor): %s", exc)
             return (
-                generate_fallback_reply(
+                enforce_brand_identity(generate_fallback_reply(
                     req, mode, can_provide_code, hint_tier, mentor_rules, mentor_profile,
                     student_prof, rag_examples, detected_weakness, recommended_lessons
-                ),
+                )),
                 True,
             )
 
@@ -1608,15 +1649,16 @@ KESİN TEKNİK KURALLAR:
     if AI_PROVIDER == "gemini" and GEMINI_API_KEY and "BURAYA" not in GEMINI_API_KEY:
         try:
             from google import genai
-            client = genai.Client(api_key=GEMINI_API_KEY)
+            from google.genai import types
+            client = genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(timeout=LLM_TIMEOUT_MS))
             response = client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
             raw_output = response.text or ""
         except Exception as exc:
-            logger.error("Gemini explain-code hatası (yedek analize geçiliyor): %s", exc)
+            logger.error("Gemini explain-code hatası/zaman aşımı (yedek analize geçiliyor): %s", exc)
     elif AI_PROVIDER == "openai" and OPENAI_API_KEY and "BURAYA" not in OPENAI_API_KEY:
         try:
             from openai import OpenAI
-            client = OpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL)
+            client = OpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL, timeout=float(LLM_TIMEOUT_SECONDS))
             completion = client.chat.completions.create(
                 model=OPENAI_MODEL,
                 temperature=0.2,
@@ -1627,7 +1669,7 @@ KESİN TEKNİK KURALLAR:
             )
             raw_output = completion.choices[0].message.content or ""
         except Exception as exc:
-            logger.error("OpenAI explain-code hatası (yedek analize geçiliyor): %s", exc)
+            logger.error("OpenAI explain-code hatası/zaman aşımı (yedek analize geçiliyor): %s", exc)
 
     parsed = _extract_json_object(raw_output)
     if parsed and isinstance(parsed.get("lines"), list) and len(parsed["lines"]) > 0:
@@ -1645,7 +1687,6 @@ KESİN TEKNİK KURALLAR:
             fb_cat, fb_exp = _classify_fallback_line(src["code"], lang, src["is_comment"])
 
             if src["is_comment"]:
-                # Yorum satırlarını asla değişken ataması olarak bırakma
                 cat = "Yorum / Görev Notu"
                 raw_exp = str(matched.get("explanation") or "").strip()
                 if not raw_exp or "değişken" in raw_exp.lower() or "atama" in raw_exp.lower():
@@ -1660,8 +1701,8 @@ KESİN TEKNİK KURALLAR:
             clean_lines.append({
                 "line": src["line"],
                 "code": src["code"][:160],
-                "category": cat,
-                "explanation": exp,
+                "category": enforce_brand_identity(cat),
+                "explanation": enforce_brand_identity(exp),
             })
 
         llm_warnings = parsed.get("warnings") if isinstance(parsed.get("warnings"), list) else []
@@ -1676,14 +1717,15 @@ KESİN TEKNİK KURALLAR:
         warnings_clean: List[str] = []
         seen_w = set()
         for w in raw_warnings:
-            w_safe = _sanitize_lesson_explain_text(w, is_lesson=is_lesson, can_provide_code=can_provide_code)
+            w_safe = enforce_brand_identity(_sanitize_lesson_explain_text(w, is_lesson=is_lesson, can_provide_code=can_provide_code))
             key = w_safe.lower()
             if w_safe and key not in seen_w:
                 warnings_clean.append(w_safe)
                 seen_w.add(key)
 
-        verdict = str(parsed.get("verdict") or "Kodun satır satır analiz edildi.").strip()
-        verdict = _sanitize_lesson_explain_text(verdict, is_lesson=is_lesson, can_provide_code=can_provide_code)
+        verdict = enforce_brand_identity(
+            _sanitize_lesson_explain_text(str(parsed.get("verdict") or "Kodun satır satır analiz edildi.").strip(), is_lesson=is_lesson, can_provide_code=can_provide_code)
+        )
 
         return {
             "lines": clean_lines,
@@ -1698,33 +1740,45 @@ KESİN TEKNİK KURALLAR:
 def health() -> Dict[str, Any]:
     return {
         "status": "ok",
-        "version": "3.2.0",
+        "version": "4.0.0",
+        "brand": {"assistant": "COD+ Asistan", "mentor": "COD+ AI Mentör"},
         "provider": AI_PROVIDER,
         "model": GEMINI_MODEL if AI_PROVIDER == "gemini" else OPENAI_MODEL,
+        "timeout_seconds": LLM_TIMEOUT_SECONDS,
+        "auth_enforced": is_auth_enforced(),
         "dataset_rows": len(DATASET_ROWS),
         "mentor_rules_count": len(load_json_store(MENTOR_MEMORY_PATH, [])),
         "mentor_profiles_count": len(load_json_store(MENTOR_PROFILES_PATH, {})),
         "student_profiles_count": len(load_json_store(STUDENT_PROFILES_PATH, {})),
         "modes": sorted(VALID_MODES),
-        "personas": ["COD+ Koç", "COD+ Asistan", "COD+ Mentör"],
+        "endpoints": [
+            "POST /api/ai/chat",
+            "POST /api/ai/explain-code",
+            "POST /api/ai/student-analysis",
+            "POST /api/ai/mentor",
+            "POST /api/ai/mentor-decision-support",
+            "POST /api/ai/mentor-learn",
+            "GET /api/ai/health",
+        ],
+        "personas": ["COD+ Asistan", "COD+ AI Mentör"],
         "features": [
             "4_distinct_mode_prompts",
-            "3_persona_identities",
-            "lesson_socratic_tiered_hints",
-            "project_copilot_full_code",
-            "mentor_clone_behavior_learning",
-            "general_assistant",
-            "null_lesson_isolation",
-            "student_weakness_and_lesson_recommendations",
+            "hint_explain_debug_short_chat",
+            "student_analysis_hamilton_100_percent",
+            "mentor_study_plan_7_days",
+            "mentor_code_review_structured",
+            "mentor_decision_support_cards",
+            "strict_privacy_no_private_chat_to_mentor",
             "explain_code_v2_categories_warnings_comment_guard",
-            "chat_history",
-            "safe_html_code_blocks",
+            "15s_timeout_resilient_fallback",
+            "jwt_and_secret_header_auth",
         ],
     }
 
 
 @app.post("/api/ai/mentor-advice")
-def add_mentor_advice(req: MentorAdviceRequest) -> Dict[str, Any]:
+def add_mentor_advice(req: MentorAdviceRequest, request: Request) -> Dict[str, Any]:
+    verify_codplus_auth(request)
     rules = update_mentor_memory([req.model_dump()])
     mentor_id = req.mentor_id or req.mentorName or "default_mentor"
     ingest_mentor_events(
@@ -1741,8 +1795,9 @@ def add_mentor_advice(req: MentorAdviceRequest) -> Dict[str, Any]:
 
 
 @app.post("/api/ai/mentor-learn")
-def learn_from_mentor(req: MentorLearnRequest) -> Dict[str, Any]:
-    """Frontend v53 `{ user_id, event }`, `events` listesi veya kök alanlardaki danışman aksiyonlarını öğrenir."""
+def learn_from_mentor(req: MentorLearnRequest, request: Request) -> Dict[str, Any]:
+    """Frontend `{ user_id, event }`, `events` listesi veya kök alanlardaki danışman aksiyonlarını öğrenir."""
+    verify_codplus_auth(request)
     ev_dict = req.event if isinstance(req.event, dict) else {}
     mentor_name = (
         req.mentor_name
@@ -1812,7 +1867,8 @@ def learn_from_mentor(req: MentorLearnRequest) -> Dict[str, Any]:
 
 
 @app.get("/api/ai/mentor-profile/{mentor_id:path}")
-def get_mentor_profile_endpoint(mentor_id: str) -> Dict[str, Any]:
+def get_mentor_profile_endpoint(mentor_id: str, request: Request) -> Dict[str, Any]:
+    verify_codplus_auth(request)
     prof = get_mentor_profile(mentor_id)
     if not prof:
         return {"mentor_id": mentor_id, "event_count": 0, "learned_summary": "Henüz bu danışman için aksiyon kaydı yok."}
@@ -1820,7 +1876,8 @@ def get_mentor_profile_endpoint(mentor_id: str) -> Dict[str, Any]:
 
 
 @app.get("/api/ai/mentor-profiles")
-def list_mentor_profiles() -> Dict[str, Any]:
+def list_mentor_profiles(request: Request) -> Dict[str, Any]:
+    verify_codplus_auth(request)
     profiles = load_json_store(MENTOR_PROFILES_PATH, {})
     return {
         "count": len(profiles),
@@ -1839,7 +1896,8 @@ def list_mentor_profiles() -> Dict[str, Any]:
 
 
 @app.get("/api/ai/student-profile/{user_id:path}")
-def get_student_profile(user_id: str) -> Dict[str, Any]:
+def get_student_profile(user_id: str, request: Request) -> Dict[str, Any]:
+    verify_codplus_auth(request)
     profiles = load_json_store(STUDENT_PROFILES_PATH, {})
     if user_id in profiles:
         return profiles[user_id]
@@ -1850,7 +1908,8 @@ def get_student_profile(user_id: str) -> Dict[str, Any]:
 
 
 @app.post("/api/ai/reset-chat/{user_id:path}")
-def reset_chat_history(user_id: str) -> Dict[str, Any]:
+def reset_chat_history(user_id: str, request: Request) -> Dict[str, Any]:
+    verify_codplus_auth(request)
     store: Dict[str, Any] = load_json_store(CHAT_HISTORY_PATH, {})
     prefix = f"{user_id}::"
     removed = [k for k in list(store.keys()) if k.startswith(prefix)]
@@ -1861,7 +1920,8 @@ def reset_chat_history(user_id: str) -> Dict[str, Any]:
 
 
 @app.post("/api/ai/explain-code")
-def explain_code(req: ExplainCodeRequest) -> Dict[str, Any]:
+def explain_code(req: ExplainCodeRequest, request: Request) -> Dict[str, Any]:
+    verify_codplus_auth(request)
     code = (req.code or "").strip()
     if not code:
         return {
@@ -1873,7 +1933,18 @@ def explain_code(req: ExplainCodeRequest) -> Dict[str, Any]:
 
 
 @app.post("/api/ai/chat")
-def chat(req: ChatRequest) -> Dict[str, Any]:
+def chat(req: ChatRequest, request: Request) -> Dict[str, Any]:
+    verify_codplus_auth(request)
+    req = _normalize_chat_request(req)
+    if not req.prompt:
+        return {
+            "reply": "Merhaba! Ben <strong>COD+ Asistan</strong>. Yardımcı olabilmem için sorunu veya takıldığın kodu yazar mısın?",
+            "reply_plain": "Merhaba! Ben COD+ Asistan. Yardımcı olabilmem için sorunu veya takıldığın kodu yazar mısın?",
+            "mode": "general_assistant",
+            "persona_name": "COD+ Asistan",
+            "fallback_used": False,
+        }
+
     mode = resolve_mode(req)
     persona_name = resolve_persona_name(req, mode)
     can_provide_code = resolve_can_provide_code(req, mode)
@@ -1924,6 +1995,14 @@ def chat(req: ChatRequest) -> Dict[str, Any]:
         detected_weakness=detected_weakness,
         recommended_lessons=recommended_lessons,
     )
+    submode = (req.context or {}).get("chat_submode")
+    if submode == "hint":
+        system_prompt += "\nEK FORMAT KURALI (hint): Doğrudan kopyala-yapıştır çözüm verme; 2-3 maddelik kısa ve öğretici ipucu listesi + 1 düşündürücü soru yaz."
+    elif submode == "debug":
+        system_prompt += "\nEK FORMAT KURALI (debug): Gönderilen koddaki hatayı satır bazlı net biçimde açıkla ve kök nedeni göster."
+    elif submode == "explain":
+        system_prompt += "\nEK FORMAT KURALI (explain): Kavramı veya kodu satır satır, sade ve somut Türkçe ile açıkla."
+
     plain_reply, used_fallback = call_llm_provider(
         system_prompt=system_prompt,
         req=req,
@@ -1938,6 +2017,7 @@ def chat(req: ChatRequest) -> Dict[str, Any]:
         detected_weakness=detected_weakness,
         recommended_lessons=recommended_lessons,
     )
+    plain_reply = enforce_brand_identity(plain_reply)
 
     append_chat_history(session_key, req.prompt, plain_reply)
     formatted_reply = format_markdown_to_safe_html(plain_reply)
