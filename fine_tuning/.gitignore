@@ -1,0 +1,6 @@
+# Büyük eğitilmiş model ağırlıklarını (4.7 GB GGUF) asla GitHub'a gönderme
+*.gguf
+*.bin
+*.safetensors
+codplus_gguf/
+codplus_outputs/

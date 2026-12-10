@@ -1,0 +1,28 @@
+# COD+ 2026 — Özel Eğitilmiş Model (Qwen2.5-Coder-7B-Instruct LoRA -> GGUF Q4_K_M)
+# Kurulum komutu (bu klasörde PowerShell açarak):
+#   ollama create codplus-ai -f Modelfile
+# Test komutu:
+#   ollama run codplus-ai
+
+FROM ./codplus-ai-7b-q4_k_m.gguf
+
+TEMPLATE """{{- if .System }}<|im_start|>system
+{{ .System }}<|im_end|>
+{{ end }}{{- range .Messages }}{{- if eq .Role "user" }}<|im_start|>user
+{{ .Content }}<|im_end|>
+{{ else if eq .Role "assistant" }}<|im_start|>assistant
+{{ .Content }}<|im_end|>
+{{ end }}{{- end }}<|im_start|>assistant
+"""
+
+PARAMETER stop "<|im_start|>"
+PARAMETER stop "<|im_end|>"
+PARAMETER temperature 0.35
+PARAMETER top_p 0.9
+PARAMETER repeat_penalty 1.08
+PARAMETER num_ctx 8192
+
+SYSTEM """Sen COD+ 2026 yazılım eğitim ve mentörlük platformunun özel eğitilmiş yapay zekâ modelisin.
+Kullanıcıya daima akıcı, motive edici ve teknik olarak doğru Türkçe ile yanıt verirsin.
+Marka kimliğin yalnızca COD+ Asistan (hızlı ders/proje desteği) ve COD+ AI Mentör (danışman ve akademik analiz) adlarından oluşur.
+Bağlamda verilen rol kurallarına (Ders Sokratik Koç, Ana Ekran & Proje Asistanı, Danışman Mentör Klonu) birebir uyarsın."""

@@ -145,14 +145,23 @@ def _extract_json_object(raw: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def _call_llm_json(prompt: str, system_role: str = "Sadece geçerli JSON döndüren COD+ AI Mentör asistanısın.") -> Optional[Dict[str, Any]]:
-    """15 saniye timeout korumalı Gemini / OpenAI JSON üretici."""
+def _call_llm_json(
+    prompt: str,
+    system_role: str = "Sadece geçerli JSON döndüren COD+ AI Mentör asistanısın.",
+    workspace_hint: str = "mentor",
+) -> Optional[Dict[str, Any]]:
+    """15 saniye timeout korumalı Gemini / OpenAI ve yerel Ollama / AnythingLLM JSON üretici."""
     provider = os.getenv("AI_PROVIDER", "mock").strip().lower()
     gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
     gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
     openai_key = os.getenv("OPENAI_API_KEY", "").strip()
     openai_base = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip()
     openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
+    ollama_base = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1").strip()
+    ollama_model = os.getenv("OLLAMA_MODEL", "codplus-ai").strip()
+    anythingllm_base = os.getenv("ANYTHINGLLM_BASE_URL", "http://localhost:3001").strip().rstrip("/")
+    anythingllm_key = os.getenv("ANYTHINGLLM_API_KEY", "").strip()
+    local_timeout = float(os.getenv("LOCAL_LLM_TIMEOUT_SECONDS", "90"))
 
     raw_output = ""
     if provider == "gemini" and gemini_key and "BURAYA" not in gemini_key:
@@ -179,6 +188,43 @@ def _call_llm_json(prompt: str, system_role: str = "Sadece geçerli JSON döndü
             raw_output = comp.choices[0].message.content or ""
         except Exception as exc:
             logger.error("COD+ AI Mentör OpenAI JSON hatası (fallback devreye giriyor): %s", exc)
+    elif provider == "ollama":
+        try:
+            from openai import OpenAI
+            client = OpenAI(api_key="ollama", base_url=ollama_base, timeout=local_timeout)
+            comp = client.chat.completions.create(
+                model=ollama_model,
+                temperature=0.25,
+                messages=[
+                    {"role": "system", "content": system_role},
+                    {"role": "user", "content": prompt},
+                ],
+            )
+            raw_output = comp.choices[0].message.content or ""
+        except Exception as exc:
+            logger.error("COD+ AI Mentör Ollama JSON hatası (fallback devreye giriyor): %s", exc)
+    elif provider == "anythingllm":
+        try:
+            ws_map = {
+                "ders": os.getenv("ANYTHINGLLM_WS_DERS", "codplus-ders").strip(),
+                "asistan": os.getenv("ANYTHINGLLM_WS_ASISTAN", "codplus-asistan").strip(),
+                "mentor": os.getenv("ANYTHINGLLM_WS_MENTOR", "codplus-mentor").strip(),
+            }
+            slug = ws_map.get(workspace_hint, ws_map["mentor"])
+            headers = {"Content-Type": "application/json"}
+            if anythingllm_key and "BURAYA" not in anythingllm_key:
+                headers["Authorization"] = f"Bearer {anythingllm_key}"
+            resp = requests.post(
+                f"{anythingllm_base}/api/v1/workspace/{slug}/chat",
+                headers=headers,
+                json={"message": f"{system_role}\n\n{prompt}", "mode": "chat"},
+                timeout=local_timeout,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            raw_output = str(data.get("textResponse") or "")
+        except Exception as exc:
+            logger.error("COD+ AI Mentör AnythingLLM JSON hatası (fallback devreye giriyor): %s", exc)
 
     return _extract_json_object(raw_output)
 

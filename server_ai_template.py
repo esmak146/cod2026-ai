@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import requests
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -58,6 +59,14 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip()
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1").strip()
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "codplus-ai").strip()
+ANYTHINGLLM_BASE_URL = os.getenv("ANYTHINGLLM_BASE_URL", "http://localhost:3001").strip().rstrip("/")
+ANYTHINGLLM_API_KEY = os.getenv("ANYTHINGLLM_API_KEY", "").strip()
+ANYTHINGLLM_WS_DERS = os.getenv("ANYTHINGLLM_WS_DERS", "codplus-ders").strip()
+ANYTHINGLLM_WS_ASISTAN = os.getenv("ANYTHINGLLM_WS_ASISTAN", "codplus-asistan").strip()
+ANYTHINGLLM_WS_MENTOR = os.getenv("ANYTHINGLLM_WS_MENTOR", "codplus-mentor").strip()
+LOCAL_LLM_TIMEOUT_SECONDS = int(os.getenv("LOCAL_LLM_TIMEOUT_SECONDS", "90"))
 
 MAX_HISTORY_TURNS = 5  # Kullanıcı + asistan toplam 10 mesaj saklanır
 VALID_MODES = {"lesson_socratic", "project_copilot", "mentor_clone", "general_assistant"}
@@ -1545,6 +1554,70 @@ def generate_fallback_reply(
     )
 
 
+def resolve_anythingllm_workspace(mode: str) -> str:
+    """COD+ 2026 modunu AnythingLLM'deki 3 ayrı yapay zekâ çalışma alanından (workspace) doğru olana yönlendirir."""
+    if mode == "lesson_socratic":
+        return os.getenv("ANYTHINGLLM_WS_DERS", ANYTHINGLLM_WS_DERS).strip() or "codplus-ders"
+    if mode == "mentor_clone":
+        return os.getenv("ANYTHINGLLM_WS_MENTOR", ANYTHINGLLM_WS_MENTOR).strip() or "codplus-mentor"
+    return os.getenv("ANYTHINGLLM_WS_ASISTAN", ANYTHINGLLM_WS_ASISTAN).strip() or "codplus-asistan"
+
+
+def _build_anythingllm_message(
+    req: ChatRequest,
+    mode: str,
+    hint_tier: Optional[int],
+    detected_weakness: Optional[str],
+    recommended_lessons: List[Dict[str, Any]],
+    mentor_profile: Optional[Dict[str, Any]],
+    mentor_rules: List[Dict[str, Any]],
+) -> str:
+    """AnythingLLM Workspace'in kendi sistem promptu + RAG bilgi tabanına ek olarak anlık ekran/kod/profil bağlamını iletir."""
+    ctx = req.context or {}
+    parts: List[str] = []
+
+    if mode == "lesson_socratic":
+        diagnosed = _infer_technical_concept(req, detected_weakness)
+        m, se, c = _extract_psychometric_scores(req)
+        parts.append(f"[BAĞLAM | 1. AI Ders Sokratik Koç | Dil: {ctx.get('lang_key') or req.language} | hint_tier: {hint_tier or 1}]")
+        if ctx.get("lesson_title"):
+            parts.append(f"Ders: {ctx.get('lesson_title')} (ID: {ctx.get('lesson_id')}, Mini Proje: {bool(ctx.get('is_mini_project'))})")
+        if ctx.get("lesson_task"):
+            parts.append(f"Görev: {ctx.get('lesson_task')}")
+        if ctx.get("student_code"):
+            parts.append(f"Öğrenci Kodu:\n{str(ctx.get('student_code'))[:1200]}")
+        if ctx.get("last_error"):
+            parts.append(f"Son Hata: {ctx.get('last_error')}")
+        parts.append(f"Ön-Analiz Kök Nedeni (ilk cümlede adlandır, asla kod bloğu verme): {diagnosed}")
+        if m is not None or se is not None or c is not None:
+            parts.append(f"Likert Skorları -> Motivasyon: {m}, Öz-Yeterlilik: {se}, Anlama: {c}")
+        if recommended_lessons:
+            rec_str = ", ".join(f"{r['id']}. Ders ({r['title']})" for r in recommended_lessons[:3])
+            parts.append(f"Tekrar Önerilebilecek Dersler: {rec_str}")
+    elif mode == "mentor_clone":
+        prof = mentor_profile or {}
+        parts.append(f"[BAĞLAM | 3. AI Danışman Klonu & Mentör | Ekran: {ctx.get('active_view') or 'danisman'}]")
+        if prof.get("learned_summary"):
+            parts.append(f"Danışman Profili ({prof.get('mentor_name') or 'Danışman'}): {prof.get('learned_summary')}")
+        if mentor_rules:
+            latest_rules = "; ".join(f"{r.get('topic')}: {r.get('advice')}" for r in mentor_rules[-4:])
+            parts.append(f"Danışman Standartları: {latest_rules}")
+        proj_block = _format_projects_and_tasks(ctx)
+        if proj_block.strip():
+            parts.append(proj_block)
+    else:
+        parts.append(f"[BAĞLAM | 2. AI COD+ Asistan ({mode}) | Dil: {ctx.get('lang_key') or req.language} | Rütbe: {resolve_user_rank(req)}]")
+        if ctx.get("student_code"):
+            parts.append(f"Editördeki Kod:\n{str(ctx.get('student_code'))[:1500]}")
+        if ctx.get("last_error"):
+            parts.append(f"Son Hata: {ctx.get('last_error')}")
+        if ctx.get("active_projects") or ctx.get("active_tasks"):
+            parts.append(_format_projects_and_tasks(ctx))
+
+    parts.append(f"\nKullanıcı Mesajı:\n{req.prompt}")
+    return "\n".join(parts)
+
+
 def call_llm_provider(
     system_prompt: str,
     req: ChatRequest,
@@ -1566,7 +1639,87 @@ def call_llm_provider(
             "Kodlama, hata ayıklama, proje mimarisi veya ekip yönetimi hakkında yardımcı olabilirim."
         ), False
 
-    if AI_PROVIDER == "gemini" and GEMINI_API_KEY and "BURAYA" not in GEMINI_API_KEY:
+    active_provider = os.getenv("AI_PROVIDER", AI_PROVIDER).strip().lower()
+
+    if active_provider == "anythingllm":
+        try:
+            base_url = os.getenv("ANYTHINGLLM_BASE_URL", ANYTHINGLLM_BASE_URL).strip().rstrip("/")
+            api_key = os.getenv("ANYTHINGLLM_API_KEY", ANYTHINGLLM_API_KEY).strip()
+            timeout_sec = float(os.getenv("LOCAL_LLM_TIMEOUT_SECONDS", str(LOCAL_LLM_TIMEOUT_SECONDS)))
+            slug = resolve_anythingllm_workspace(mode)
+            headers = {"Content-Type": "application/json"}
+            if api_key and "BURAYA" not in api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+            payload = {
+                "message": _build_anythingllm_message(
+                    req=req,
+                    mode=mode,
+                    hint_tier=hint_tier,
+                    detected_weakness=detected_weakness,
+                    recommended_lessons=recommended_lessons,
+                    mentor_profile=mentor_profile,
+                    mentor_rules=mentor_rules,
+                ),
+                "mode": "chat",
+                "sessionId": f"{resolve_user_key(req)}_{mode}",
+            }
+            resp = requests.post(
+                f"{base_url}/api/v1/workspace/{slug}/chat",
+                headers=headers,
+                json=payload,
+                timeout=timeout_sec,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            raw_text = str(data.get("textResponse") or "").strip()
+            if raw_text:
+                return enforce_brand_identity(
+                    apply_socratic_guardrail(raw_text, req, mode, can_provide_code, hint_tier, detected_weakness)
+                ), False
+            logger.warning("AnythingLLM (%s) boş yanıt döndürdü, yedek motora geçiliyor.", slug)
+        except Exception as exc:
+            logger.error("AnythingLLM API çağrısında hata/zaman aşımı (yedek moda geçiliyor): %s", exc)
+            return (
+                enforce_brand_identity(generate_fallback_reply(
+                    req, mode, can_provide_code, hint_tier, mentor_rules, mentor_profile,
+                    student_prof, rag_examples, detected_weakness, recommended_lessons
+                )),
+                True,
+            )
+
+    if active_provider == "ollama":
+        try:
+            from openai import OpenAI
+            ollama_url = os.getenv("OLLAMA_BASE_URL", OLLAMA_BASE_URL).strip()
+            ollama_mdl = os.getenv("OLLAMA_MODEL", OLLAMA_MODEL).strip()
+            timeout_sec = float(os.getenv("LOCAL_LLM_TIMEOUT_SECONDS", str(LOCAL_LLM_TIMEOUT_SECONDS)))
+            client = OpenAI(api_key="ollama", base_url=ollama_url, timeout=timeout_sec)
+            messages = [{"role": "system", "content": system_prompt}]
+            for h in chat_history:
+                messages.append({"role": h["role"], "content": h["content"]})
+            messages.append({"role": "user", "content": req.prompt})
+            completion = client.chat.completions.create(
+                model=ollama_mdl,
+                temperature=0.4 if can_provide_code else 0.3,
+                messages=messages,
+            )
+            raw_text = (completion.choices[0].message.content or "").strip()
+            if raw_text:
+                return enforce_brand_identity(
+                    apply_socratic_guardrail(raw_text, req, mode, can_provide_code, hint_tier, detected_weakness)
+                ), False
+            logger.warning("Ollama (%s) boş yanıt döndürdü, yedek motora geçiliyor.", ollama_mdl)
+        except Exception as exc:
+            logger.error("Ollama API çağrısında hata/zaman aşımı (yedek moda geçiliyor): %s", exc)
+            return (
+                enforce_brand_identity(generate_fallback_reply(
+                    req, mode, can_provide_code, hint_tier, mentor_rules, mentor_profile,
+                    student_prof, rag_examples, detected_weakness, recommended_lessons
+                )),
+                True,
+            )
+
+    if active_provider == "gemini" and GEMINI_API_KEY and "BURAYA" not in GEMINI_API_KEY:
         try:
             from google import genai
             from google.genai import types
@@ -1591,7 +1744,7 @@ def call_llm_provider(
                 True,
             )
 
-    if AI_PROVIDER == "openai" and OPENAI_API_KEY and "BURAYA" not in OPENAI_API_KEY:
+    if active_provider == "openai" and OPENAI_API_KEY and "BURAYA" not in OPENAI_API_KEY:
         try:
             from openai import OpenAI
             client = OpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL, timeout=float(LLM_TIMEOUT_SECONDS))
@@ -1906,7 +2059,45 @@ KESİN TEKNİK KURALLAR:
 """
 
     raw_output = ""
-    if AI_PROVIDER == "gemini" and GEMINI_API_KEY and "BURAYA" not in GEMINI_API_KEY:
+    active_provider = os.getenv("AI_PROVIDER", AI_PROVIDER).strip().lower()
+    if active_provider == "anythingllm":
+        try:
+            base_url = os.getenv("ANYTHINGLLM_BASE_URL", ANYTHINGLLM_BASE_URL).strip().rstrip("/")
+            api_key = os.getenv("ANYTHINGLLM_API_KEY", ANYTHINGLLM_API_KEY).strip()
+            timeout_sec = float(os.getenv("LOCAL_LLM_TIMEOUT_SECONDS", str(LOCAL_LLM_TIMEOUT_SECONDS)))
+            slug = resolve_anythingllm_workspace("lesson_socratic" if is_lesson else "project_copilot")
+            headers = {"Content-Type": "application/json"}
+            if api_key and "BURAYA" not in api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+            resp = requests.post(
+                f"{base_url}/api/v1/workspace/{slug}/chat",
+                headers=headers,
+                json={"message": prompt, "mode": "chat"},
+                timeout=timeout_sec,
+            )
+            resp.raise_for_status()
+            raw_output = str(resp.json().get("textResponse") or "")
+        except Exception as exc:
+            logger.error("AnythingLLM explain-code hatası/zaman aşımı (yedek analize geçiliyor): %s", exc)
+    elif active_provider == "ollama":
+        try:
+            from openai import OpenAI
+            ollama_url = os.getenv("OLLAMA_BASE_URL", OLLAMA_BASE_URL).strip()
+            ollama_mdl = os.getenv("OLLAMA_MODEL", OLLAMA_MODEL).strip()
+            timeout_sec = float(os.getenv("LOCAL_LLM_TIMEOUT_SECONDS", str(LOCAL_LLM_TIMEOUT_SECONDS)))
+            client = OpenAI(api_key="ollama", base_url=ollama_url, timeout=timeout_sec)
+            completion = client.chat.completions.create(
+                model=ollama_mdl,
+                temperature=0.2,
+                messages=[
+                    {"role": "system", "content": "Sadece geçerli JSON döndüren Türkçe bir kod analiz motorusun."},
+                    {"role": "user", "content": prompt},
+                ],
+            )
+            raw_output = completion.choices[0].message.content or ""
+        except Exception as exc:
+            logger.error("Ollama explain-code hatası/zaman aşımı (yedek analize geçiliyor): %s", exc)
+    elif active_provider == "gemini" and GEMINI_API_KEY and "BURAYA" not in GEMINI_API_KEY:
         try:
             from google import genai
             from google.genai import types
@@ -1915,7 +2106,7 @@ KESİN TEKNİK KURALLAR:
             raw_output = response.text or ""
         except Exception as exc:
             logger.error("Gemini explain-code hatası/zaman aşımı (yedek analize geçiliyor): %s", exc)
-    elif AI_PROVIDER == "openai" and OPENAI_API_KEY and "BURAYA" not in OPENAI_API_KEY:
+    elif active_provider == "openai" and OPENAI_API_KEY and "BURAYA" not in OPENAI_API_KEY:
         try:
             from openai import OpenAI
             client = OpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL, timeout=float(LLM_TIMEOUT_SECONDS))
@@ -1998,13 +2189,27 @@ KESİN TEKNİK KURALLAR:
 
 @app.get("/api/ai/health")
 def health() -> Dict[str, Any]:
+    active_provider = os.getenv("AI_PROVIDER", AI_PROVIDER).strip().lower()
+    active_model = {
+        "gemini": GEMINI_MODEL,
+        "openai": OPENAI_MODEL,
+        "ollama": os.getenv("OLLAMA_MODEL", OLLAMA_MODEL).strip(),
+        "anythingllm": f"anythingllm:{os.getenv('OLLAMA_MODEL', OLLAMA_MODEL).strip()}",
+        "mock": "mock-socratic-v5",
+    }.get(active_provider, OPENAI_MODEL)
     return {
         "status": "ok",
-        "version": "5.0.0",
+        "version": "5.1.0",
         "backend_url": DEFAULT_BACKEND_URL,
         "brand": {"assistant": "COD+ Asistan", "mentor": "COD+ AI Mentör"},
-        "provider": AI_PROVIDER,
-        "model": GEMINI_MODEL if AI_PROVIDER == "gemini" else OPENAI_MODEL,
+        "provider": active_provider,
+        "model": active_model,
+        "anythingllm_workspaces": {
+            "lesson_socratic": resolve_anythingllm_workspace("lesson_socratic"),
+            "project_copilot": resolve_anythingllm_workspace("project_copilot"),
+            "general_assistant": resolve_anythingllm_workspace("general_assistant"),
+            "mentor_clone": resolve_anythingllm_workspace("mentor_clone"),
+        },
         "timeout_seconds": LLM_TIMEOUT_SECONDS,
         "auth_enforced": is_auth_enforced(),
         "dataset_rows": len(DATASET_ROWS),
@@ -2029,6 +2234,8 @@ def health() -> Dict[str, Any]:
         "personas": ["COD+ Asistan", "COD+ AI Mentör"],
         "features": [
             "4_distinct_mode_prompts",
+            "anythingllm_3_workspace_bridge",
+            "ollama_local_custom_model",
             "likert_5_psychometric_dynamic_tone",
             "motivation_pre_post_analysis",
             "smart_review_dynamic_variant_0_spoiler",
