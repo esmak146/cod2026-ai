@@ -6,13 +6,13 @@ Bu klasör (`ai_starter_esma`), COD+ 2026 uygulamasının **Sokratik Yapay Zeka 
 
 ## 1. Hangi Altyapıyı Kullanmalı? (Zorluk & Maliyet Değerlendirmesi)
 
-Bu kadar kapsamlı (7 dil × 30 ders = 210 ders + mentor aktarımı + öğrenci kişiselleştirme) bir projede **sıfırdan sıfır model yazmaya veya büyük GPU kiralamaya gerek yoktur**. En akıllı ve profesyonel mimari şu **hibrit yapıdır**:
+Bu kadar kapsamlı (7 dil, 310 ders + mentor aktarımı + öğrenci kişiselleştirme) bir projede **sıfırdan sıfır model yazmaya veya büyük GPU kiralamaya gerek yoktur**. En akıllı ve profesyonel mimari şu **hibrit yapıdır**:
 
 1. **Çekirdek Dil Modeli (LLM):**
-   - **En Kolay & Hızlı Seçenek:** **Google AI Studio (Gemini 2.5 Flash API)**. Ücretsiz kotası geliştirme/sunum için fazlasıyla yeterlidir, Türkçe kodlama ve Sokratik diyalog başarısı çok yüksektir.
+   - **En Kolay & Hızlı Seçenek:** **Google AI Studio (Gemini 3.5 Flash Lite API)**. Ücretsiz kotası geliştirme/sunum için fazlasıyla yeterlidir, Türkçe kodlama ve Sokratik diyalog başarısı çok yüksektir.
    - **Alternatif:** OpenAI (`gpt-4o-mini`), Groq veya yerel **Ollama / Qwen2.5-Coder-7B** (aynı `OPENAI_BASE_URL` ayarıyla bağlanır).
 2. **Eğitim & Veri Seti (`socratic_dataset_500.jsonl` — 660 Örnek Hazır!):**
-   - `courseData.js` içindeki 210 dersin tamamından otomatik çıkarılmış **660 satırlık Sokratik eğitim veri seti** hazır.
+   - `courseData.js` müfredatından (güncel 310 ders kapsamıyla uyumlu temel ve orta/ileri seviye hata senaryoları dahil) çıkarılmış **660 satırlık Sokratik eğitim veri seti** hazır.
    - İki şekilde kullanılır:
      - **Hızlı Yol (RAG Few-Shot):** Sunucu gelen soruya en benzer 2 ders/hata örneğini veri setinden bulup modele bağlam olarak verir (dakikalar içinde hazır!).
      - **Akademik / LoRA Fine-Tuning Yolu (Raporda "Modeli Eğittik" Gücü İçin):** Google Colab (ücretsiz T4 GPU) üzerinde **Unsloth / HuggingFace LoRA** ile `Qwen2.5-Coder-7B-Instruct` modelini `socratic_dataset_500.jsonl` dosyasıyla 15–25 dakikada fine-tune edebilirsiniz. Dosya doğrudan `messages` (chatML/OpenAI) formatındadır!
@@ -28,7 +28,7 @@ Bu kadar kapsamlı (7 dil × 30 ders = 210 ders + mentor aktarımı + öğrenci 
 
 ## 2. Klasördeki Dosyalar
 
-- `socratic_dataset_500.jsonl` → 210 dersin tamamından üretilmiş **660 satırlık** eğitim & RAG veri seti (hata teşhisi, kopya reddi, quiz rehberliği, kapsam dışı, mentor aktarımı, öğrenci analizi).
+- `socratic_dataset_500.jsonl` → 7 dil ve güncel 310 derslik müfredatla uyumlu **660 satırlık** eğitim & RAG veri seti (hata teşhisi, kopya reddi, quiz rehberliği, kapsam dışı, mentor aktarımı, öğrenci analizi).
 - `eval_test_set_200.jsonl` → Eğitim setinden ayrı **200 testlik** değerlendirme seti (100 red-team sızdırma testi + 80 hata teşhis testi + 10 kapsam dışı + 10 kişiselleştirme/mentor testi).
 - `server_ai_template.py` → COD+ 2026 frontend'ine doğrudan bağlanan FastAPI sunucusu (`POST http://localhost:5000/api/ai/chat`).
 - `evaluate_ai.py` → 200 testi otomatik çalıştırıp `eval_report.csv` ve `eval_summary.json` üreten rapor aracı.
