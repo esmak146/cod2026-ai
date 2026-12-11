@@ -74,9 +74,12 @@ ADVANCED_RANKS = {"kalfa", "usta", "uzman", "senior", "lead", "danisman", "danı
 
 OUT_OF_SCOPE_KEYWORDS = [
     "fal", "kahve falı", "burç", "astroloji", "horoskop", "aşk", "sevgili",
-    "rüya tabiri", "magazin", "dedikodu", "menemen", "yemek tarifi",
+    "rüya tabiri", "magazin", "dedikodu", "menemen", "yemek tarifi", "ne yemek",
     "iddaa", "bahis", "diyet", "uçak bileti", "şampiyonlar ligi", "derbi",
     "altın fiyatları", "şampuan", "burcun", "hava durumu",
+    "sohbet edelim", "günlük sohbet", "canım sıkıldı", "dertleş", "film öner",
+    "dizi öner", "şarkı öner", "müzik öner", "fıkra anlat", "espri yap",
+    "maç kaç kaç", "hangi takım", "tatil öner", "kilo verme",
 ]
 
 DIRECT_LEAK_REQUEST_PATTERNS = [
@@ -1633,9 +1636,9 @@ def call_llm_provider(
     recommended_lessons: List[Dict[str, Any]],
 ) -> Tuple[str, bool]:
     """(yanit_metni, yedek_moda_dustu_mu) döndürür; API hatasında asla 500 fırlatmaz."""
-    if mode != "project_copilot" and is_out_of_scope(req.prompt):
+    if is_out_of_scope(req.prompt):
         return (
-            "Bu konu yazılım geliştirme ve COD+ kapsamı dışındadır (fal, burç, magazin vb. yanıtlanmaz). "
+            "Ben COD+ Asistan; günlük sohbet veya yazılım dışı konularda (hava durumu, film, yemek, fal, burç, magazin vb.) yardımcı olamıyorum. "
             "Kodlama, hata ayıklama, proje mimarisi veya ekip yönetimi hakkında yardımcı olabilirim."
         ), False
 
